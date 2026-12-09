@@ -15,6 +15,7 @@ public sealed partial class ToastContainer : LibraryComponentBase, IToastContain
     private ToastPosition? _position;
     private int? _maxVisible;
     private bool? _pauseOnHover;
+    private volatile bool _disposed;
 
     [Inject]
     internal IToastService ToastService { get; set; } = default!;
@@ -64,7 +65,18 @@ public sealed partial class ToastContainer : LibraryComponentBase, IToastContain
         ToastService.ToastsChanged += OnToastsChanged;
     }
 
-    private void OnToastsChanged() => InvokeAsync(StateHasChanged);
+    // ToastsChanged can fire on a timer thread; the render is queued and may run after Dispose.
+    private void OnToastsChanged()
+    {
+        if (!_disposed)
+            InvokeAsync(RenderIfAlive);
+    }
+
+    private void RenderIfAlive()
+    {
+        if (!_disposed)
+            StateHasChanged();
+    }
 
     // Hover handlers are always bound and check PauseOnHover here, because a conditional
     // attribute inside the element's start tag is not emitted as Razor control flow.
@@ -111,6 +123,7 @@ public sealed partial class ToastContainer : LibraryComponentBase, IToastContain
     /// <inheritdoc/>
     public void Dispose()
     {
+        _disposed = true;
         ToastService.ToastsChanged -= OnToastsChanged;
     }
 

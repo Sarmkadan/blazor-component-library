@@ -5,13 +5,12 @@ using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using System.Timers;
 
 /// <summary>
 /// Default implementation of <see cref="IToastService"/>.
-/// Each toast with a positive <c>DurationMs</c> value is automatically dismissed via a
-/// <see cref="System.Timers.Timer"/> so the calling component does not need to manage
-/// any async lifecycle state.
+/// Toasts with a positive <c>DurationMs</c> value are automatically dismissed by a single
+/// shared <see cref="System.Threading.Timer"/> that expires all due toasts in one pass, so the
+/// calling component does not need to manage any async lifecycle state.
 /// </summary>
 public sealed class ToastService : IToastService, IDisposable
 {
@@ -23,11 +22,18 @@ public sealed class ToastService : IToastService, IDisposable
     private readonly int _defaultDurationMs;
     private readonly List<ToastMessage> _toasts = new();
     private readonly Queue<ToastMessage> _pendingToasts = new();
-    private readonly Dictionary<Guid, Timer> _timers = new();
+    private readonly Dictionary<Guid, Expiry> _expiries = new();
+    private readonly Timer _expiryTimer;
+    private readonly List<Guid> _expiredIds = new();
     private readonly Dictionary<string, Guid> _dedupCache = new();
     private readonly object _lock = new();
     private readonly object _eventLock = new();
     private int _maxVisibleToasts;
+    private long _nextDueTick = long.MaxValue;
+    private bool _disposed;
+
+    // Deadlines use Environment.TickCount64 (milliseconds, monotonic).
+    private readonly record struct Expiry(long DueTick, bool Paused);
 
     /// <summary>Initialises a new instance of <see cref="ToastService"/>.</summary>
     /// <param name="logger">
@@ -41,6 +47,7 @@ public sealed class ToastService : IToastService, IDisposable
     {
         _logger = logger ?? NullLogger<ToastService>.Instance;
         _defaultDurationMs = (int)(options?.Value ?? new ToastOptions()).DefaultDuration.TotalMilliseconds;
+        _expiryTimer = new Timer(OnExpiryTimerElapsed, null, Timeout.Infinite, Timeout.Infinite);
     }
 
     /// <inheritdoc/>
@@ -126,6 +133,9 @@ public sealed class ToastService : IToastService, IDisposable
             {
                 _dedupCache[GetDedupKey(message)] = toastId;
             }
+
+            if (!queued && effectiveDurationMs > 0)
+                ScheduleExpiryLocked(toastId, Environment.TickCount64 + effectiveDurationMs);
         }
 
         if (queued)
@@ -136,8 +146,6 @@ public sealed class ToastService : IToastService, IDisposable
 
         _logger.LogInformation("Toast added successfully with ID: {ToastId}", toastId);
         InvokeToastsChanged();
-        if (effectiveDurationMs > 0)
-            ScheduleDismiss(toastId, effectiveDurationMs);
     }
 
     /// <inheritdoc/>
@@ -148,31 +156,9 @@ public sealed class ToastService : IToastService, IDisposable
         bool removed;
         lock (_lock)
         {
-            var toastToRemove = _toasts.FirstOrDefault(t => t.Id == id);
-            removed = _toasts.RemoveAll(t => t.Id == id) > 0;
-            if (_timers.Remove(id, out var timer))
-                timer.Dispose();
-
-            if (Dedup && toastToRemove != null)
-            {
-                var dedupKey = GetDedupKey(toastToRemove.Message);
-                if (_dedupCache.TryGetValue(dedupKey, out var cachedId)
-                    && cachedId == id
-                    && !_toasts.Any(t => GetDedupKey(t.Message) == dedupKey))
-                {
-                    _dedupCache.Remove(dedupKey);
-                }
-            }
-
-            if (removed && _pendingToasts.Count > 0)
-            {
-                var promotedToast = _pendingToasts.Dequeue();
-                _toasts.Add(promotedToast);
-                if (Dedup)
-                    _dedupCache[GetDedupKey(promotedToast.Message)] = promotedToast.Id;
-                if (promotedToast.DurationMs > 0)
-                    ScheduleDismiss(promotedToast.Id, promotedToast.DurationMs);
-            }
+            removed = RemoveToastLocked(id);
+            if (removed)
+                PromotePendingLocked(1);
         }
 
         if (!removed)
@@ -191,7 +177,8 @@ public sealed class ToastService : IToastService, IDisposable
         {
             _toasts.Clear();
             _pendingToasts.Clear();
-            DisposeTimers();
+            _expiries.Clear();
+            RecomputeNextExpiryLocked();
             if (Dedup)
             {
                 _dedupCache.Clear();
@@ -202,29 +189,110 @@ public sealed class ToastService : IToastService, IDisposable
         InvokeToastsChanged();
     }
 
-    private void ScheduleDismiss(Guid id, int durationMs)
+    /// <summary>Removes a toast and its expiry. Must be called under <see cref="_lock"/>.</summary>
+    private bool RemoveToastLocked(Guid id)
     {
-        var timer = new Timer(durationMs) { AutoReset = false };
-        timer.Elapsed += (_, _) =>
-        {
-            // System.Timers.Timer silently swallows exceptions thrown from Elapsed,
-            // so failures must be logged here rather than rethrown.
-            try
-            {
-                Dismiss(id);
-            }
-            catch (ObjectDisposedException)
-            {
-                // Timer or service is being disposed, ignore
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Failed to auto-dismiss toast with ID: {ToastId}", id);
-            }
-        };
+        _expiries.Remove(id);
+        var toastToRemove = _toasts.FirstOrDefault(t => t.Id == id);
+        if (_toasts.RemoveAll(t => t.Id == id) == 0)
+            return false;
 
-        lock (_lock) { _timers[id] = timer; }
-        timer.Start();
+        if (Dedup && toastToRemove != null)
+        {
+            var dedupKey = GetDedupKey(toastToRemove.Message);
+            if (_dedupCache.TryGetValue(dedupKey, out var cachedId)
+                && cachedId == id
+                && !_toasts.Any(t => GetDedupKey(t.Message) == dedupKey))
+            {
+                _dedupCache.Remove(dedupKey);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>Moves up to <paramref name="slots"/> queued toasts into the visible list. Must be called under <see cref="_lock"/>.</summary>
+    private void PromotePendingLocked(int slots)
+    {
+        for (var i = 0; i < slots && _pendingToasts.Count > 0; i++)
+        {
+            var promotedToast = _pendingToasts.Dequeue();
+            _toasts.Add(promotedToast);
+            if (Dedup)
+                _dedupCache[GetDedupKey(promotedToast.Message)] = promotedToast.Id;
+            if (promotedToast.DurationMs > 0)
+                ScheduleExpiryLocked(promotedToast.Id, Environment.TickCount64 + promotedToast.DurationMs);
+        }
+    }
+
+    /// <summary>Sets a toast's deadline (unpaused) and arms the shared timer if it is now the earliest. Must be called under <see cref="_lock"/>.</summary>
+    private void ScheduleExpiryLocked(Guid id, long dueTick)
+    {
+        _expiries[id] = new Expiry(dueTick, Paused: false);
+        if (dueTick < _nextDueTick)
+        {
+            _nextDueTick = dueTick;
+            if (!_disposed)
+                _expiryTimer.Change(Math.Max(0, dueTick - Environment.TickCount64), Timeout.Infinite);
+        }
+    }
+
+    /// <summary>Recomputes the earliest unpaused deadline and re-arms the shared timer. Must be called under <see cref="_lock"/>.</summary>
+    private void RecomputeNextExpiryLocked()
+    {
+        var next = long.MaxValue;
+        foreach (var expiry in _expiries.Values)
+        {
+            if (!expiry.Paused && expiry.DueTick < next)
+                next = expiry.DueTick;
+        }
+
+        _nextDueTick = next;
+        if (_disposed)
+            return;
+
+        if (next == long.MaxValue)
+            _expiryTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        else
+            _expiryTimer.Change(Math.Max(0, next - Environment.TickCount64), Timeout.Infinite);
+    }
+
+    /// <summary>
+    /// Single timer callback: dismisses every unpaused toast whose deadline has passed in one pass,
+    /// promotes queued toasts into the freed slots, re-arms the timer, and raises
+    /// <see cref="ToastsChanged"/> once if anything was removed.
+    /// </summary>
+    private void OnExpiryTimerElapsed(object? state)
+    {
+        var expired = 0;
+        lock (_lock)
+        {
+            if (_disposed)
+                return;
+
+            var now = Environment.TickCount64;
+            _expiredIds.Clear();
+            foreach (var (id, expiry) in _expiries)
+            {
+                if (!expiry.Paused && expiry.DueTick <= now)
+                    _expiredIds.Add(id);
+            }
+
+            foreach (var id in _expiredIds)
+            {
+                if (RemoveToastLocked(id))
+                {
+                    expired++;
+                    _logger.LogInformation("Toast auto-dismissed with ID: {ToastId}", id);
+                }
+            }
+
+            PromotePendingLocked(expired);
+            RecomputeNextExpiryLocked();
+        }
+
+        if (expired > 0)
+            InvokeToastsChanged();
     }
 
     private bool TryUpdateExistingToast(string dedupKey, int durationMs)
@@ -240,16 +308,8 @@ public sealed class ToastService : IToastService, IDisposable
         _toasts.Remove(existingToast);
         _toasts.Add(updatedToast);
 
-        if (durationMs > 0 && _timers.TryGetValue(updatedToast.Id, out var existingTimer))
-        {
-            existingTimer.Stop();
-            existingTimer.Interval = durationMs;
-            existingTimer.Start();
-        }
-        else if (durationMs > 0)
-        {
-            ScheduleDismiss(updatedToast.Id, durationMs);
-        }
+        if (durationMs > 0)
+            ScheduleExpiryLocked(updatedToast.Id, Environment.TickCount64 + durationMs);
 
         _logger.LogInformation("Deduplicated toast updated with ID: {ToastId}, new count: {Count}", updatedToast.Id, updatedToast.Count);
         InvokeToastsChanged();
@@ -266,9 +326,9 @@ public sealed class ToastService : IToastService, IDisposable
     {
         lock (_lock)
         {
-            if (_timers.TryGetValue(id, out var timer))
+            if (_expiries.TryGetValue(id, out var expiry))
             {
-                timer.Stop();
+                _expiries[id] = expiry with { Paused = true };
                 _logger.LogDebug("Paused toast timer for ID: {ToastId}", id);
             }
         }
@@ -283,10 +343,9 @@ public sealed class ToastService : IToastService, IDisposable
     {
         lock (_lock)
         {
-            if (_timers.TryGetValue(id, out var timer))
+            if (_expiries.ContainsKey(id))
             {
-                timer.Interval = remainingMs;
-                timer.Start();
+                ScheduleExpiryLocked(id, Environment.TickCount64 + (long)Math.Ceiling(remainingMs));
                 _logger.LogDebug("Resumed toast timer for ID: {ToastId} with {RemainingMs}ms remaining", id, remainingMs);
             }
         }
@@ -305,14 +364,13 @@ public sealed class ToastService : IToastService, IDisposable
     {
         lock (_lock)
         {
-            DisposeTimers();
-        }
-    }
+            if (_disposed)
+                return;
 
-    private void DisposeTimers()
-    {
-        foreach (var timer in _timers.Values)
-            timer.Dispose();
-        _timers.Clear();
+            _disposed = true;
+            _expiries.Clear();
+        }
+
+        _expiryTimer.Dispose();
     }
 }
