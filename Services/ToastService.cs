@@ -33,7 +33,7 @@ public sealed class ToastService : IToastService, IDisposable
     private bool _disposed;
 
     // Deadlines use Environment.TickCount64 (milliseconds, monotonic).
-    private readonly record struct Expiry(long DueTick, bool Paused);
+    private readonly record struct Expiry(long DueTick, bool Paused, double RemainingMs);
 
     /// <summary>Initialises a new instance of <see cref="ToastService"/>.</summary>
     /// <param name="logger">
@@ -245,7 +245,7 @@ public sealed class ToastService : IToastService, IDisposable
     /// <summary>Sets a toast's deadline (unpaused) and arms the shared timer if it is now the earliest. Must be called under <see cref="_lock"/>.</summary>
     private void ScheduleExpiryLocked(Guid id, long dueTick)
     {
-        _expiries[id] = new Expiry(dueTick, Paused: false);
+        _expiries[id] = new Expiry(dueTick, Paused: false, RemainingMs: dueTick - Environment.TickCount64);
         if (dueTick < _nextDueTick)
         {
             _nextDueTick = dueTick;
@@ -379,7 +379,8 @@ public sealed class ToastService : IToastService, IDisposable
         {
             if (_expiries.TryGetValue(id, out var expiry))
             {
-                _expiries[id] = expiry with { Paused = true };
+                _expiries[id] = expiry with { Paused = true, RemainingMs = Math.Max(0, expiry.DueTick - Environment.TickCount64) };
+                RecomputeNextExpiryLocked();
                 _logger.LogDebug("Paused toast timer for ID: {ToastId}", id);
             }
         }
@@ -394,10 +395,11 @@ public sealed class ToastService : IToastService, IDisposable
     {
         lock (_lock)
         {
-            if (_expiries.ContainsKey(id))
+            if (_expiries.TryGetValue(id, out var expiry))
             {
-                ScheduleExpiryLocked(id, Environment.TickCount64 + (long)Math.Ceiling(remainingMs));
-                _logger.LogDebug("Resumed toast timer for ID: {ToastId} with {RemainingMs}ms remaining", id, remainingMs);
+                var newRemainingMs = Math.Min(expiry.RemainingMs, remainingMs);
+                ScheduleExpiryLocked(id, Environment.TickCount64 + (long)Math.Ceiling(newRemainingMs));
+                _logger.LogDebug("Resumed toast timer for ID: {ToastId} with {RemainingMs}ms remaining", id, newRemainingMs);
             }
         }
     }
