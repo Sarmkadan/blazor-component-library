@@ -17,8 +17,9 @@ public sealed partial class Modal : LibraryComponentBase, IModal, IDisposable, I
 {
     private bool _isVisible = false;
     private ElementReference _dialogElement;
-    private ElementReference? _triggerElement;
+    private string? _triggerElementId;
     private bool _disposed;
+    private IJSObjectReference? _modalModule;
 
     [Inject]
     private IJSRuntime JSRuntime { get; set; } = default!;
@@ -58,6 +59,21 @@ public sealed partial class Modal : LibraryComponentBase, IModal, IDisposable, I
         _ => "modal-medium"
     };
 
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (_isVisible && _modalModule != null)
+        {
+            try
+            {
+                await _dialogElement.FocusAsync();
+            }
+            catch
+            {
+                // Ignore focus errors (element might not be ready)
+            }
+        }
+    }
+
     /// <summary>
     /// Shows the modal dialog. Saves the currently focused element so it can be
     /// restored when the modal closes (WCAG 2.1 SC 2.4.3).
@@ -86,22 +102,35 @@ public sealed partial class Modal : LibraryComponentBase, IModal, IDisposable, I
             throw new ArgumentException($"Invalid ModalSize value: {Size}.", nameof(Size));
         }
 
+        // Initialize the modal module if not already done
+        if (_modalModule == null)
+        {
+            try
+            {
+                _modalModule = await JSRuntime.InvokeAsync<IJSObjectReference>("import", "./_content/BlazorComponentLibrary/js/bcl-modal.js")
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                // Fallback to default behavior if module initialization fails
+            }
+        }
+
         // Save the currently focused element before showing the modal
-        _triggerElement = await GetActiveElementReference();
+        if (_modalModule != null)
+        {
+            try
+            {
+                _triggerElementId = await _modalModule.InvokeAsync<string>("saveFocus");
+            }
+            catch
+            {
+                // Fallback to default behavior if saveFocus fails
+            }
+        }
 
         _isVisible = true;
         StateHasChanged();
-
-        // Focus the dialog after it renders
-        await Task.Delay(100); // Allow time for the dialog to render
-        try
-        {
-            await _dialogElement.FocusAsync();
-        }
-        catch
-        {
-            // Ignore focus errors (element might not be ready)
-        }
     }
 
     /// <summary>
@@ -121,37 +150,20 @@ public sealed partial class Modal : LibraryComponentBase, IModal, IDisposable, I
 
         if (OnClose.HasDelegate)
         {
-            await OnClose.InvokeAsync().ConfigureAwait(false);
+            await OnClose.InvokeAsync();
         }
 
         // Restore focus to the trigger element
-        if (_triggerElement.HasValue)
+        if (_modalModule != null && _triggerElementId != null)
         {
             try
             {
-                await _triggerElement.Value.FocusAsync();
+                await _modalModule.InvokeVoidAsync("restoreFocus", _triggerElementId);
             }
             catch
             {
                 // Ignore focus errors (element might be disposed)
             }
-        }
-    }
-
-    /// <summary>
-    /// Gets a reference to the currently focused element.
-    /// </summary>
-    /// <returns>ElementReference to the active element, or default if none.</returns>
-    private async Task<ElementReference> GetActiveElementReference()
-    {
-        try
-        {
-            return await JSRuntime.InvokeAsync<ElementReference>("getActiveElement");
-        }
-        catch
-        {
-            // Fallback to default if JS interop fails
-            return default;
         }
     }
 
@@ -187,7 +199,17 @@ public sealed partial class Modal : LibraryComponentBase, IModal, IDisposable, I
 
         // Clean up any JavaScript interop resources
         _disposed = true;
-        await ValueTask.CompletedTask;
+        if (_modalModule != null)
+        {
+            try
+            {
+                await _modalModule.DisposeAsync();
+            }
+            catch (JSDisconnectedException)
+            {
+                // Ignore if the JS runtime is disconnected
+            }
+        }
     }
 
     /// <summary>
