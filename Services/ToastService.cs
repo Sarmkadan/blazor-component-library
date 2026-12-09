@@ -103,39 +103,55 @@ public sealed class ToastService : IToastService, IDisposable
             throw new ToastServiceException(NegativeDurationExceptionMessage);
         }
 
-        Guid toastId;
-        bool queued;
+        Guid toastId = Guid.Empty;
+        bool queued = false;
+        bool shouldRaiseEvent = false;
 
         lock (_lock)
         {
             if (Dedup)
             {
                 var dedupKey = GetDedupKey(message);
-                if (TryUpdateExistingToast(dedupKey, effectiveDurationMs))
-                    return;
+                if (TryUpdateExistingToastLocked(dedupKey, effectiveDurationMs, out toastId, out queued))
+                {
+                    shouldRaiseEvent = !queued;
+                    if (queued)
+                    {
+                        _logger.LogInformation("Deduplicated queued toast updated with ID: {ToastId}", toastId);
+                    }
+                    else
+                    {
+                        _logger.LogInformation("Deduplicated toast updated with ID: {ToastId}", toastId);
+                    }
+                }
             }
 
-            // Create new toast
-            toastId = Guid.NewGuid();
-            var toast = new ToastMessage(toastId, message, type, effectiveDurationMs, icon);
-            queued = _maxVisibleToasts > 0 && _toasts.Count >= _maxVisibleToasts;
-            if (queued)
+            if (!shouldRaiseEvent && toastId == Guid.Empty)
             {
-                _pendingToasts.Enqueue(toast);
-            }
-            else
-            {
-                _toasts.Add(toast);
-            }
+                // Create new toast
+                toastId = Guid.NewGuid();
+                var toast = new ToastMessage(toastId, message, type, effectiveDurationMs, icon);
+                queued = _maxVisibleToasts > 0 && _toasts.Count >= _maxVisibleToasts;
+                if (queued)
+                {
+                    _pendingToasts.Enqueue(toast);
+                }
+                else
+                {
+                    _toasts.Add(toast);
+                }
 
-            // Update cache with actual ID
-            if (Dedup && !queued)
-            {
-                _dedupCache[GetDedupKey(message)] = toastId;
-            }
+                // Update cache with actual ID
+                if (Dedup && !queued)
+                {
+                    _dedupCache[GetDedupKey(message)] = toastId;
+                }
 
-            if (!queued && effectiveDurationMs > 0)
-                ScheduleExpiryLocked(toastId, Environment.TickCount64 + effectiveDurationMs);
+                if (!queued && effectiveDurationMs > 0)
+                    ScheduleExpiryLocked(toastId, Environment.TickCount64 + effectiveDurationMs);
+
+                shouldRaiseEvent = !queued;
+            }
         }
 
         if (queued)
@@ -145,7 +161,8 @@ public sealed class ToastService : IToastService, IDisposable
         }
 
         _logger.LogInformation("Toast added successfully with ID: {ToastId}", toastId);
-        InvokeToastsChanged();
+        if (shouldRaiseEvent)
+            InvokeToastsChanged();
     }
 
     /// <inheritdoc/>
@@ -295,25 +312,59 @@ public sealed class ToastService : IToastService, IDisposable
             InvokeToastsChanged();
     }
 
-    private bool TryUpdateExistingToast(string dedupKey, int durationMs)
+    /// <summary>
+    /// Tries to update an existing toast (visible or pending) with the same dedup key.
+    /// Returns true if updated, and sets toastId/queued to the updated toast's info.
+    /// Must be called under <see cref="_lock"/>.
+    /// </summary>
+    private bool TryUpdateExistingToastLocked(string dedupKey, int durationMs, out Guid toastId, out bool queued)
     {
-        if (!_dedupCache.TryGetValue(dedupKey, out var cachedId))
-            return false;
+        toastId = Guid.Empty;
+        queued = false;
 
-        var existingToast = _toasts.FirstOrDefault(t => t.Id == cachedId);
-        if (existingToast == null)
-            return false;
+        // Check visible toasts first
+        if (_dedupCache.TryGetValue(dedupKey, out var cachedId))
+        {
+            var existingToast = _toasts.FirstOrDefault(t => t.Id == cachedId);
+            if (existingToast != null)
+            {
+                var updatedToast = existingToast with { Count = existingToast.Count + 1 };
+                _toasts.Remove(existingToast);
+                _toasts.Add(updatedToast);
 
-        var updatedToast = existingToast with { Count = existingToast.Count + 1 };
-        _toasts.Remove(existingToast);
-        _toasts.Add(updatedToast);
+                if (durationMs > 0)
+                    ScheduleExpiryLocked(updatedToast.Id, Environment.TickCount64 + durationMs);
 
-        if (durationMs > 0)
-            ScheduleExpiryLocked(updatedToast.Id, Environment.TickCount64 + durationMs);
+                toastId = updatedToast.Id;
+                return true;
+            }
+        }
 
-        _logger.LogInformation("Deduplicated toast updated with ID: {ToastId}, new count: {Count}", updatedToast.Id, updatedToast.Count);
-        InvokeToastsChanged();
-        return true;
+        // Check pending toasts for dedup match
+        var pendingToast = _pendingToasts.FirstOrDefault(t => GetDedupKey(t.Message) == dedupKey);
+        if (pendingToast != null)
+        {
+            // Update the pending toast's count
+            var updatedPending = pendingToast with { Count = pendingToast.Count + 1 };
+            // Queue is FIFO, so we need to rebuild it
+            var newQueue = new Queue<ToastMessage>();
+            foreach (var t in _pendingToasts)
+            {
+                if (t.Id == pendingToast.Id)
+                    newQueue.Enqueue(updatedPending);
+                else
+                    newQueue.Enqueue(t);
+            }
+            _pendingToasts.Clear();
+            foreach (var t in newQueue)
+                _pendingToasts.Enqueue(t);
+
+            toastId = pendingToast.Id;
+            queued = true;
+            return true;
+        }
+
+        return false;
     }
 
     private static string GetDedupKey(string message) => message.Trim();
@@ -353,10 +404,12 @@ public sealed class ToastService : IToastService, IDisposable
 
     private void InvokeToastsChanged()
     {
+        Action? handler;
         lock (_eventLock)
         {
-            ToastsChanged?.Invoke();
+            handler = ToastsChanged;
         }
+        handler?.Invoke();
     }
 
     /// <inheritdoc/>
