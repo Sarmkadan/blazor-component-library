@@ -38,6 +38,34 @@ public sealed class NullSafeComparer : IComparer<object?>
     }
 }
 
+/// <summary>
+/// Describes the page of rows that a <see cref="DataTableItemsProvider{TItem}"/> must return.
+/// </summary>
+/// <param name="StartIndex">Zero-based index of the first requested row in the sorted sequence. Always a multiple of <paramref name="Count"/>.</param>
+/// <param name="Count">Number of rows requested, equal to the table's <see cref="DataTable{TItem}.PageSize"/> at request time. The provider may return fewer at the end of the data.</param>
+/// <param name="SortProperty">Name of the public property of the row type to sort by, or null for the source's natural order.</param>
+/// <param name="SortDirection">Direction of the sort. Meaningful only when <paramref name="SortProperty"/> is not null.</param>
+public sealed record DataTableItemsRequest(int StartIndex, int Count, string? SortProperty, SortDirection SortDirection);
+
+/// <summary>
+/// The page of rows and the total row count returned by a <see cref="DataTableItemsProvider{TItem}"/>.
+/// </summary>
+/// <typeparam name="TItem">The type of the row items.</typeparam>
+/// <param name="Items">The rows of the requested page, already sorted and windowed. Must not be null.</param>
+/// <param name="TotalCount">Number of rows across all pages, before windowing. Must be non-negative.</param>
+public sealed record DataTableItemsResult<TItem>(IReadOnlyList<TItem> Items, int TotalCount);
+
+/// <summary>
+/// Asynchronously supplies one page of rows to a <see cref="DataTable{TItem}"/>, so that paging and
+/// sorting can run against a remote source. The table calls it when <see cref="DataTable{TItem}.ItemsProvider"/>
+/// or <see cref="DataTable{TItem}.PageSize"/> changes, and from <see cref="DataTable{TItem}.GoToPageAsync"/>
+/// and <see cref="DataTable{TItem}.SortByAsync"/>.
+/// </summary>
+/// <typeparam name="TItem">The type of the row items.</typeparam>
+/// <param name="request">Describes the page to return.</param>
+/// <returns>The rows of the requested page and the total row count.</returns>
+public delegate Task<DataTableItemsResult<TItem>> DataTableItemsProvider<TItem>(DataTableItemsRequest request);
+
 public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<TItem>, IDisposable, IAsyncDisposable
 {
     private IEnumerable<TItem> _data = Enumerable.Empty<TItem>();
@@ -57,6 +85,13 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     private int _virtualizationThreshold = 500;
     private bool _useVirtualization;
     private (int PageSize, bool EnableVirtualization, int VirtualizationThreshold, int MaxRows) _lastViewInputs = (10, false, 500, 5000);
+    private DataTableItemsProvider<TItem>? _loadedProvider;
+    private int _loadedPageSize;
+    private int _pageIndex;
+    private string? _sortProperty;
+    private SortDirection _sortPropertyDirection = SortDirection.Ascending;
+    private int _providerRequestVersion;
+    private int? _totalCount;
 
     // Cache for compiled property accessors to avoid reflection per cell render
     private static readonly ConcurrentDictionary<(Type ItemType, string PropertyName), Func<object, object?>> _propertyAccessorCache = new();
@@ -277,6 +312,23 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     public EventCallback<ISet<TItem>> SelectedItemsChanged { get; set; }
 
     /// <summary>
+    /// Gets or sets an asynchronous data source that replaces <see cref="SetData"/> as the source of rows.
+    /// Each page is requested with a <see cref="DataTableItemsRequest"/>; changing this delegate or
+    /// <see cref="PageSize"/> reloads the first page. While set, <see cref="SetData"/>, <see cref="Refresh"/>,
+    /// <see cref="SortBy"/>, <see cref="AddSortKey"/> and <see cref="ClearSort"/> do not change the view;
+    /// use <see cref="GoToPageAsync"/> and <see cref="SortByAsync"/> instead. <see cref="MaxRows"/> and
+    /// <see cref="EnableVirtualization"/> do not apply to provider results. Leave null to use <see cref="SetData"/>.
+    /// </summary>
+    [Parameter]
+    public DataTableItemsProvider<TItem>? ItemsProvider { get; set; }
+
+    /// <summary>
+    /// Gets the total number of rows reported by the most recent <see cref="ItemsProvider"/> response, across
+    /// all pages. Null when no provider is set or before its first response.
+    /// </summary>
+    public int? TotalCount => _totalCount;
+
+    /// <summary>
     /// Sets the data source for the data table.
     /// </summary>
     /// <param name="data">The enumerable collection of data items.</param>
@@ -348,6 +400,42 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     }
 
     /// <summary>
+    /// Loads the page at <paramref name="pageIndex"/> from <see cref="ItemsProvider"/>. The page size is <see cref="PageSize"/>.
+    /// </summary>
+    /// <param name="pageIndex">The zero-based index of the page to load.</param>
+    /// <returns>A task that completes when the page has been loaded and rendered.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="pageIndex"/> is negative.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="ItemsProvider"/> is null.</exception>
+    public Task GoToPageAsync(int pageIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
+        var provider = RequireItemsProvider();
+
+        _pageIndex = pageIndex;
+        return LoadPageAsync(provider);
+    }
+
+    /// <summary>
+    /// Sorts the rows served by <see cref="ItemsProvider"/> by a property of the row type, and loads the first page.
+    /// The provider performs the sort; the table only passes the property name and direction in the request.
+    /// </summary>
+    /// <param name="propertyName">The name of the public property of the row type to sort by.</param>
+    /// <param name="direction">The sort direction.</param>
+    /// <returns>A task that completes when the first page has been loaded and rendered.</returns>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="propertyName"/> is null or whitespace.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="ItemsProvider"/> is null.</exception>
+    public Task SortByAsync(string propertyName, SortDirection direction = SortDirection.Ascending)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(propertyName);
+        var provider = RequireItemsProvider();
+
+        _sortProperty = propertyName;
+        _sortPropertyDirection = direction;
+        _pageIndex = 0;
+        return LoadPageAsync(provider);
+    }
+
+    /// <summary>
     /// Toggles the visibility of a column by name.
     /// If the column is currently hidden, it will be shown. If it is currently shown, it will be hidden.
     /// </summary>
@@ -392,7 +480,17 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
         
         // Only re-project the view when an input that shapes it actually changes
         var viewInputs = (PageSize, EnableVirtualization, VirtualizationThreshold, MaxRows);
-        if (viewInputs != _lastViewInputs)
+
+        // Switching from a provider back to SetData: the local view must be projected again.
+        var providerRemoved = ItemsProvider is null && _loadedProvider is not null;
+        if (providerRemoved)
+        {
+            _loadedProvider = null;
+            _totalCount = null;
+            _pageIndex = 0;
+        }
+
+        if (viewInputs != _lastViewInputs || providerRemoved)
         {
             if (MaxRows != _lastViewInputs.MaxRows)
             {
@@ -403,6 +501,27 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
             _pageVersion++;
             ApplyView();
         }
+    }
+
+    /// <inheritdoc/>
+    protected override async Task OnParametersSetAsync()
+    {
+        await base.OnParametersSetAsync();
+
+        if (ItemsProvider is not { } provider)
+        {
+            return;
+        }
+
+        if (Equals(provider, _loadedProvider) && PageSize == _loadedPageSize)
+        {
+            return;
+        }
+
+        _loadedProvider = provider;
+        _loadedPageSize = PageSize;
+        _pageIndex = 0;
+        await LoadPageAsync(provider);
     }
 
     /// <summary>
@@ -476,6 +595,12 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     /// </summary>
     private void ApplyView()
     {
+        // A provider-backed view is loaded asynchronously by LoadPageAsync.
+        if (ItemsProvider is not null)
+        {
+            return;
+        }
+
         // Materialize once: the view is enumerated on every render and by selection logic.
         var sortedData = _sortState.ApplySort().ToList();
 
@@ -486,6 +611,39 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
             || (PageSize > VirtualizationThreshold && sortedData.Count > VirtualizationThreshold);
 
         _currentViewData = _useVirtualization ? sortedData : sortedData.Take(PageSize).ToList();
+    }
+
+    /// <summary>
+    /// Returns <see cref="ItemsProvider"/>, failing when the table is not provider-backed.
+    /// </summary>
+    /// <returns>The current items provider.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when <see cref="ItemsProvider"/> is null.</exception>
+    private DataTableItemsProvider<TItem> RequireItemsProvider() =>
+        ItemsProvider ?? throw new InvalidOperationException(
+            $"{nameof(GoToPageAsync)} and {nameof(SortByAsync)} require {nameof(ItemsProvider)} to be set.");
+
+    /// <summary>
+    /// Requests the current page from <paramref name="provider"/> and renders it. A response that is
+    /// superseded by a newer request, or that arrives after disposal, is discarded.
+    /// </summary>
+    /// <param name="provider">The provider to request the page from.</param>
+    /// <returns>A task that completes when the response has been applied or discarded.</returns>
+    private async Task LoadPageAsync(DataTableItemsProvider<TItem> provider)
+    {
+        var requestVersion = ++_providerRequestVersion;
+        var request = new DataTableItemsRequest(_pageIndex * PageSize, PageSize, _sortProperty, _sortPropertyDirection);
+        var result = await provider(request);
+
+        if (_disposed || requestVersion != _providerRequestVersion)
+        {
+            return;
+        }
+
+        _currentViewData = result.Items.ToList();
+        _totalCount = result.TotalCount;
+        _useVirtualization = false;
+        _pageVersion++;
+        NotifyStateChanged();
     }
 
     /// <summary>
