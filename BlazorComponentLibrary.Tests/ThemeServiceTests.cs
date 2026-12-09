@@ -87,6 +87,63 @@ public sealed class ThemeServiceTests
     }
 
     /// <summary>
+    /// Verifies that SetThemeAsync updates the current theme.
+    /// </summary>
+    [Fact]
+    public async Task SetThemeAsync_Dark_UpdatesCurrentTheme()
+    {
+        // Arrange
+        var service = CreateService();
+
+        // Act
+        await service.SetThemeAsync(ThemeMode.Dark);
+
+        // Assert
+        Assert.Equal(ThemeMode.Dark, service.CurrentTheme);
+    }
+
+    /// <summary>
+    /// Verifies that SetThemeAsync does not complete until an async ThemeChangedAsync subscriber has finished.
+    /// </summary>
+    [Fact]
+    public async Task SetThemeAsync_AwaitsAsyncSubscribers()
+    {
+        // Arrange
+        var service = CreateService();
+        var gate = new TaskCompletionSource();
+        service.ThemeChangedAsync += _ => gate.Task;
+
+        // Act
+        var pending = service.SetThemeAsync(ThemeMode.Light);
+
+        // Assert
+        Assert.False(pending.IsCompleted);
+        gate.SetResult();
+        await pending;
+        Assert.Equal(ThemeMode.Light, service.CurrentTheme);
+    }
+
+    /// <summary>
+    /// Verifies that LoadThemeAsync applies a valid persisted theme from local storage.
+    /// </summary>
+    [Fact]
+    public async Task LoadThemeAsync_StoredDark_AppliesDark()
+    {
+        // Arrange
+        var jsMock = new Mock<IJSRuntime>();
+        jsMock
+            .Setup(js => js.InvokeAsync<string?>(It.IsAny<string>(), It.IsAny<object?[]?>()))
+            .Returns(new ValueTask<string?>("Dark"));
+        var service = new ThemeService(jsMock.Object);
+
+        // Act
+        await service.LoadThemeAsync();
+
+        // Assert
+        Assert.Equal(ThemeMode.Dark, service.CurrentTheme);
+    }
+
+    /// <summary>
     /// Verifies that creating a new instance of the ThemeService class with a null IJSRuntime throws an ArgumentNullException.
     /// </summary>
     [Fact]

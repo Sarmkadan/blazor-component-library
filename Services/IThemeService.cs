@@ -1,5 +1,7 @@
 namespace BlazorComponentLibrary.Services;
 
+using BlazorComponentLibrary.Exceptions;
+
 /// <summary>Represents the available UI theme modes.</summary>
 public enum ThemeMode
 {
@@ -40,9 +42,31 @@ public interface IThemeService
     void SetTheme(ThemeMode theme);
 
     /// <summary>
-    /// Reads the persisted theme preference from local storage and applies it.
+    /// Changes the active theme, awaits the browser update and local storage write,
+    /// then awaits every <see cref="ThemeChangedAsync"/> subscriber in turn.
+    /// Completes without work when the requested mode equals <see cref="CurrentTheme"/>.
+    /// </summary>
+    /// <param name="theme">The new theme mode to apply.</param>
+    /// <returns>A task that completes once the browser update and all async subscribers have finished.</returns>
+    /// <exception cref="ThemeServiceException">Thrown when the browser update fails with an unexpected error.</exception>
+    Task SetThemeAsync(ThemeMode theme);
+
+    /// <summary>Raised by <see cref="SetThemeAsync"/> and <see cref="LoadThemeAsync"/> when the theme changes. Subscribers are awaited sequentially in subscription order; an exception from one stops the remaining subscribers and propagates to the caller.</summary>
+    event Func<ThemeMode, Task>? ThemeChangedAsync;
+
+    /// <summary>
+    /// Reads the persisted theme preference from local storage and applies it, awaiting the browser update.
     /// Call this once during application startup, e.g. inside
     /// <c>OnAfterRenderAsync(firstRender: true)</c> of the root layout.
     /// </summary>
+    /// <returns>A task that completes once the stored preference has been applied.</returns>
+    /// <exception cref="ThemeServiceException">Thrown when local storage cannot be read through JS interop.</exception>
+    Task LoadThemeAsync();
+
+    /// <summary>
+    /// Equivalent to <see cref="LoadThemeAsync"/>. Kept for existing callers.
+    /// </summary>
+    /// <returns>A task that completes once the stored preference has been applied.</returns>
+    /// <exception cref="ThemeServiceException">Thrown when local storage cannot be read through JS interop.</exception>
     Task InitializeAsync();
 }

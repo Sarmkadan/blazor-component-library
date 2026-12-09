@@ -32,6 +32,9 @@ public sealed class ThemeService : IThemeService
     /// </summary>
     public event Action<string>? OnThemeChanged;
 
+    /// <inheritdoc/>
+    public event Func<ThemeMode, Task>? ThemeChangedAsync;
+
     /// <summary>Initialises a new instance of <see cref="ThemeService"/>.</summary>
     /// <param name="jsRuntime">The JS interop runtime injected by the DI container.</param>
     /// <param name="logger">Optional logger. When omitted a no-op logger is used.</param>
@@ -43,8 +46,11 @@ public sealed class ThemeService : IThemeService
     }
 
     /// <inheritdoc/>
+    public Task InitializeAsync() => LoadThemeAsync();
+
+    /// <inheritdoc/>
     /// <exception cref="ThemeServiceException">Thrown when there is an error accessing local storage or applying theme.</exception>
-    public async Task InitializeAsync()
+    public async Task LoadThemeAsync()
     {
         _logger.LogDebug("Initializing theme service");
 
@@ -67,7 +73,7 @@ public sealed class ThemeService : IThemeService
         if (Enum.TryParse<ThemeMode>(stored, ignoreCase: true, out var persisted) &&
             Enum.IsDefined(typeof(ThemeMode), persisted))
         {
-            ApplyTheme(persisted, persist: false);
+            await ApplyThemeAsync(persisted, persist: false).ConfigureAwait(false);
         }
         // If the stored value is null, empty, or not a defined ThemeMode,
         // we simply keep the default (ThemeMode.System) without throwing.
@@ -77,35 +83,81 @@ public sealed class ThemeService : IThemeService
     public void SetTheme(ThemeMode theme)
     {
         _logger.LogDebug("Theme change requested for {ThemeMode}", theme);
-        ApplyTheme(theme, persist: true);
-    }
 
-    private void ApplyTheme(ThemeMode theme, bool persist)
-    {
-        // Do not raise events or perform any work if the theme is unchanged.
-        if (theme == _currentTheme)
+        if (!TryBeginChange(theme, out var attributeValue))
         {
             return;
         }
 
-        _currentTheme = theme;
-        _logger.LogInformation("Theme applied with {ThemeMode}", theme);
+        // The interop calls are intentionally fire-and-forget: SetTheme is synchronous
+        // by contract, and the in-memory theme remains authoritative even if the browser
+        // update fails. Faults are observed inside PushToBrowserAsync so they never
+        // surface as unobserved task exceptions. Use SetThemeAsync to await the update.
+        _ = PushToBrowserAsync(attributeValue, theme);
 
-        var attributeValue = theme switch
+        InvokeThemeChanged(theme);
+        InvokeOnThemeChanged(attributeValue);
+    }
+
+    /// <inheritdoc/>
+    public async Task SetThemeAsync(ThemeMode theme)
+    {
+        _logger.LogDebug("Async theme change requested for {ThemeMode}", theme);
+        await ApplyThemeAsync(theme, persist: true).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Updates the in-memory theme and computes the attribute value for it.
+    /// Returns <c>false</c> (with no side effects) when the theme is unchanged.
+    /// </summary>
+    private bool TryBeginChange(ThemeMode theme, out string attributeValue)
+    {
+        attributeValue = theme switch
         {
             ThemeMode.Dark => "dark",
             ThemeMode.Light => "light",
             _ => "auto",
         };
 
-        // The interop calls are intentionally fire-and-forget: SetTheme is synchronous
-        // by contract, and the in-memory theme remains authoritative even if the browser
-        // update fails. Faults are observed inside PushToBrowserAsync so they never
-        // surface as unobserved task exceptions.
-        _ = PushToBrowserAsync(attributeValue, persist ? theme : null);
+        // Do not raise events or perform any work if the theme is unchanged.
+        if (theme == _currentTheme)
+        {
+            return false;
+        }
+
+        _currentTheme = theme;
+        _logger.LogInformation("Theme applied with {ThemeMode}", theme);
+        return true;
+    }
+
+    private async Task ApplyThemeAsync(ThemeMode theme, bool persist)
+    {
+        if (!TryBeginChange(theme, out var attributeValue))
+        {
+            return;
+        }
+
+        await PushToBrowserAsync(attributeValue, persist ? theme : null).ConfigureAwait(false);
 
         InvokeThemeChanged(theme);
         InvokeOnThemeChanged(attributeValue);
+        await RaiseThemeChangedAsync(theme).ConfigureAwait(false);
+    }
+
+    private async Task RaiseThemeChangedAsync(ThemeMode theme)
+    {
+        // GetInvocationList returns a snapshot, so subscribers added or removed
+        // while awaiting do not affect this notification.
+        var handlers = ThemeChangedAsync;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        foreach (var handler in handlers.GetInvocationList().Cast<Func<ThemeMode, Task>>())
+        {
+            await handler(theme).ConfigureAwait(false);
+        }
     }
 
     private async Task PushToBrowserAsync(string attributeValue, ThemeMode? persistAs)
