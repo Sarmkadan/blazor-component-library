@@ -62,9 +62,30 @@ public sealed partial class Modal : LibraryComponentBase, IModal, IDisposable, I
     /// Shows the modal dialog. Saves the currently focused element so it can be
     /// restored when the modal closes (WCAG 2.1 SC 2.4.3).
     /// </summary>
+    /// <exception cref="ObjectDisposedException">Thrown when the modal has been disposed.</exception>
     /// <exception cref="ModalException">Thrown when there is an error showing the modal.</exception>
     public async Task Show()
     {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(Modal), "Cannot show a disposed modal.");
+        }
+
+        if (string.IsNullOrWhiteSpace(Title))
+        {
+            throw new ArgumentException("Title cannot be null, empty, or whitespace.", nameof(Title));
+        }
+
+        if (ChildContent is null)
+        {
+            throw new ArgumentNullException(nameof(ChildContent), "ChildContent cannot be null.");
+        }
+
+        if (!Enum.IsDefined(typeof(ModalSize), Size))
+        {
+            throw new ArgumentException($"Invalid ModalSize value: {Size}.", nameof(Size));
+        }
+
         // Save the currently focused element before showing the modal
         _triggerElement = await GetActiveElementReference();
 
@@ -86,9 +107,15 @@ public sealed partial class Modal : LibraryComponentBase, IModal, IDisposable, I
     /// <summary>
     /// Hides the modal dialog and restores focus to the element that opened it.
     /// </summary>
+    /// <exception cref="ObjectDisposedException">Thrown when the modal has been disposed.</exception>
     /// <exception cref="ModalException">Thrown when there is an error hiding the modal.</exception>
     public async Task Hide()
     {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(Modal), "Cannot hide a disposed modal.");
+        }
+
         _isVisible = false;
         StateHasChanged();
 
