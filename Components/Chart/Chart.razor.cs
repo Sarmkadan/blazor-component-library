@@ -106,6 +106,7 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
     /// </summary>
     /// <param name="seriesIndex">The index of the series to toggle.</param>
     /// <param name="visible">Whether the series should be visible.</param>
+    [JSInvokable]
     public void SetSeriesVisibility(int seriesIndex, bool visible)
     {
         // This method is called from JavaScript interop when a legend item is clicked
@@ -198,6 +199,7 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
             }
 
             // Render the chart via JavaScript interop
+            // This will handle the actual rendering based on current parameters
             await RenderChartCoreAsync(geometryCache, _dataHash, forceRefresh);
         }
         catch (JSDisconnectedException)
@@ -246,9 +248,15 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
             // Only initialize once
             if (!_isInitialized)
             {
-                await InitializeChartInterop();
-                _isInitialized = true;
+                var initialized = await InitializeChartInterop();
+                if (initialized)
+                {
+                    _isInitialized = true;
+                }
             }
+
+            // Format the data using ValueFormatter
+            var formattedData = _data.Select(item => ValueFormatter(Convert.ToDouble(item))).ToList();
 
             // Invoke JavaScript to render/update the chart
             // This will handle the actual rendering based on current parameters
@@ -261,7 +269,7 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
                 Colors,
                 Options,
                 Annotations,
-                ValueFormatter,
+                formattedData,
                 geometryCache,
                 dataHash,
                 forceRefresh,
@@ -285,11 +293,11 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
     /// Initializes JavaScript interop modules lazily to avoid errors during prerendering.
     /// </summary>
     /// <returns>A task representing the asynchronous operation.</returns>
-    private async Task InitializeChartInterop()
+    private async Task<bool> InitializeChartInterop()
     {
         if (_disposed || JSRuntime == null)
         {
-            return;
+            return false;
         }
 
         try
@@ -314,6 +322,7 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
 
             // Initialize the chart interop
             await JSRuntime.InvokeVoidAsync("blazorChartInterop.initialize", _chartElement);
+            return true;
         }
         catch (JSException ex) when (ex.Message.Contains("prerender", StringComparison.OrdinalIgnoreCase) ||
                                       ex.Message.Contains("not available", StringComparison.OrdinalIgnoreCase) ||
@@ -321,11 +330,13 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
         {
             // Ignore errors during prerendering, when JS is not available, or module import fails
             Logger?.LogDebug(ex, "Chart interop initialization skipped during prerender or unavailable JS environment");
+            return false;
         }
         catch (Exception ex)
         {
             // Log initialization errors but don't throw
             Logger?.LogDebug(ex, "Chart interop initialization failed");
+            return false;
         }
     }
 
@@ -572,4 +583,6 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
             ForceRefresh = forceRefresh;
         }
     }
-}
+}```
+
+wwwroot/js/blazor-chart-interop.js

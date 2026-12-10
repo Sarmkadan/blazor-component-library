@@ -7,6 +7,9 @@ using FluentAssertions;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Microsoft.JSInterop;
+using Microsoft.AspNetCore.Components;
+using System.Reflection;
 
 /// <summary>
 /// Comprehensive unit tests for the <see cref="Chart{TData}"/> component public API.
@@ -558,5 +561,52 @@ public sealed class ChartRazorUnitTests : TestContext
         retrievedAnnotation.Label.Should().Be("Reference Range");
         retrievedAnnotation.Color.Should().Be("rgba(255, 200, 0, 0.3)");
         retrievedAnnotation.Tooltip.Should().Be("Values between 50 and 75");
+    }
+
+    /// <summary>
+    /// Verifies that the SetSeriesVisibility method has the JSInvokable attribute.
+    /// </summary>
+    [Fact]
+    public void SetSeriesVisibility_HasJSInvokableAttribute()
+    {
+        // Arrange
+        var methodInfo = typeof(Chart<int>).GetMethod("SetSeriesVisibility");
+
+        // Act
+        var attribute = methodInfo.GetCustomAttribute<JSInvokableAttribute>();
+
+        // Assert
+        attribute.Should().NotBeNull();
+    }
+
+    /// <summary>
+    /// Verifies that the chart renders with data and that the JS interop call is made with the correct arguments.
+    /// </summary>
+    [Fact]
+    public void Chart_RenderWithData_JSInteropCalledWithCorrectArguments()
+    {
+        // Arrange
+        var data = new List<int> { 1, 2, 3, 4, 5 };
+        var labels = new List<string> { "A", "B", "C", "D", "E" };
+        var colors = new List<string> { "#FF0000", "#00FF00", "#0000FF" };
+
+        var jsRuntime = new MockJSInterop(JSRuntime);
+        Services.AddSingleton<IJSRuntime>(jsRuntime);
+
+        var cut = RenderComponent<Chart<int>>(parameters => parameters
+            .Add(p => p.Labels, labels)
+            .Add(p => p.Colors, colors));
+
+        // Act
+        cut.Instance.SetData(data);
+
+        // Assert
+        jsRuntime.VerifyInvoke("blazorChartInterop.renderChart")
+            .Should().NotBeNull()
+            .And.Subject.Arguments.Should().NotContain(a => a is Func<double, string>);
+
+        // Verify that the data is included in the arguments
+        var args = jsRuntime.Invocations["blazorChartInterop.renderChart"].First().Arguments;
+        args.Should().Contain(a => a is IEnumerable<string> formattedData && formattedData.Any());
     }
 }
