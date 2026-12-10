@@ -570,7 +570,7 @@ public sealed class ChartRazorUnitTests : TestContext
     public void SetSeriesVisibility_HasJSInvokableAttribute()
     {
         // Arrange
-        var methodInfo = typeof(Chart<int>).GetMethod("SetSeriesVisibility");
+        var methodInfo = typeof(Chart<int>).GetMethod("SetSeriesVisibility")!;
 
         // Act
         var attribute = methodInfo.GetCustomAttribute<JSInvokableAttribute>();
@@ -583,15 +583,13 @@ public sealed class ChartRazorUnitTests : TestContext
     /// Verifies that the chart renders with data and that the JS interop call is made with the correct arguments.
     /// </summary>
     [Fact]
-    public void Chart_RenderWithData_JSInteropCalledWithCorrectArguments()
+    public async Task Chart_RenderWithData_JSInteropCalledWithCorrectArguments()
     {
         // Arrange
+        JSInterop.Mode = JSRuntimeMode.Loose;
         var data = new List<int> { 1, 2, 3, 4, 5 };
         var labels = new List<string> { "A", "B", "C", "D", "E" };
         var colors = new List<string> { "#FF0000", "#00FF00", "#0000FF" };
-
-        var jsRuntime = new MockJSInterop(JSRuntime);
-        Services.AddSingleton<IJSRuntime>(jsRuntime);
 
         var cut = RenderComponent<Chart<int>>(parameters => parameters
             .Add(p => p.Labels, labels)
@@ -601,12 +599,26 @@ public sealed class ChartRazorUnitTests : TestContext
         cut.Instance.SetData(data);
 
         // Assert
-        jsRuntime.VerifyInvoke("blazorChartInterop.renderChart")
-            .Should().NotBeNull()
-            .And.Subject.Arguments.Should().NotContain(a => a is Func<double, string>);
+        // The render is deferred (Task.Delay in RenderChartAsync), so poll until the interop call lands.
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!JSInterop.Invocations.Any(i => i.Identifier == "blazorChartInterop.renderChart") && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
 
-        // Verify that the data is included in the arguments
-        var args = jsRuntime.Invocations["blazorChartInterop.renderChart"].First().Arguments;
-        args.Should().Contain(a => a is IEnumerable<string> formattedData && formattedData.Any());
+        JSInterop.VerifyInvoke("blazorChartInterop.renderChart");
+
+        var arguments = JSInterop.Invocations
+            .Where(i => i.Identifier == "blazorChartInterop.renderChart")
+            .Last()
+            .Arguments;
+
+        // No delegate may cross the JS boundary; it cannot be serialized.
+        arguments.Should().NotContain(a => a is Delegate);
+
+        // The formatted data series must be part of the payload.
+        bool IsFormattedData(object? a) =>
+            a is IEnumerable<string> formattedData && formattedData.SequenceEqual(new[] { "1", "2", "3", "4", "5" });
+        arguments.Any(IsFormattedData).Should().BeTrue();
     }
 }

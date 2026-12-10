@@ -126,7 +126,7 @@ window.blazorChartInterop.renderChart = async function (
     colors,
     options,
     annotations,
-    valueFormatter,
+    formattedData,
     geometryCache,
     dataHash,
     forceRefresh,

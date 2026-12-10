@@ -583,6 +583,4 @@ public sealed partial class Chart<TData> : LibraryComponentBase, IChart<TData>, 
             ForceRefresh = forceRefresh;
         }
     }
-}```
-
-wwwroot/js/blazor-chart-interop.js
+}
