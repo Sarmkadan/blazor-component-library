@@ -475,7 +475,7 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     protected override void OnParametersSet()
     {
         base.OnParametersSet();
-        
+
         // Only re-project the view when an input that shapes it actually changes
         var viewInputs = (PageSize, EnableVirtualization, VirtualizationThreshold, MaxRows);
 
