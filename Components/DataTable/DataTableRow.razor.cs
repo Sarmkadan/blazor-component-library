@@ -1,6 +1,7 @@
 namespace BlazorComponentLibrary.Components.DataTable;
 
 using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
 
 /// <summary>
 /// Renders a single row of a <see cref="DataTable{TItem}"/>. Receives the row model and its
@@ -42,6 +43,13 @@ public sealed partial class DataTableRow<TItem> : LibraryComponentBase
     public EventCallback<TItem> OnRowClick { get; set; }
 
     /// <summary>
+    /// Gets or sets the callback invoked on click with <see cref="Item"/> and whether the Shift key
+    /// was held (<see cref="MouseEventArgs.ShiftKey"/>). Invoked in addition to <see cref="OnRowClick"/>.
+    /// </summary>
+    [Parameter]
+    public EventCallback<(TItem Item, bool ShiftKey)> OnRowClickWithShift { get; set; }
+
+    /// <summary>
     /// Determines whether the row needs to be re-rendered by comparing the current
     /// <see cref="Item"/> and <see cref="IsSelected"/> values against the values used for the
     /// last successful render. Unrelated rows in the parent's foreach loop keep their previous
@@ -64,8 +72,21 @@ public sealed partial class DataTableRow<TItem> : LibraryComponentBase
     }
 
     /// <summary>
-    /// Invokes <see cref="OnRowClick"/> with the row's <see cref="Item"/> when the row is clicked.
+    /// Invokes <see cref="OnRowClick"/> with the row's <see cref="Item"/>, and
+    /// <see cref="OnRowClickWithShift"/> with the item and the click's Shift key state, when the row is clicked.
     /// </summary>
+    /// <param name="args">The mouse event arguments of the click.</param>
     /// <returns>A task representing the asynchronous invocation.</returns>
-    private Task HandleClickAsync() => OnRowClick.HasDelegate ? OnRowClick.InvokeAsync(Item) : Task.CompletedTask;
+    private async Task HandleClickAsync(MouseEventArgs args)
+    {
+        if (OnRowClick.HasDelegate)
+        {
+            await OnRowClick.InvokeAsync(Item);
+        }
+
+        if (OnRowClickWithShift.HasDelegate)
+        {
+            await OnRowClickWithShift.InvokeAsync((Item, args.ShiftKey));
+        }
+    }
 }

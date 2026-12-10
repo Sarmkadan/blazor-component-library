@@ -2,7 +2,6 @@ namespace BlazorComponentLibrary.Components.DataTable;
 
 using BlazorComponentLibrary.Exceptions;
 using Microsoft.AspNetCore.Components;
-using Microsoft.AspNetCore.Components.Web;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
@@ -71,7 +70,6 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     private IEnumerable<TItem> _data = Enumerable.Empty<TItem>();
     private List<TItem> _currentViewData = new();
     private readonly SortState<TItem> _sortState = new();
-    private bool _isShiftKeyPressed = false;
     private ISet<string> _hiddenColumns = new HashSet<string>();
     private ISet<TItem> _selectedItems = new HashSet<TItem>();
     private TItem? _lastSelectedItem;
@@ -649,17 +647,17 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     /// <summary>
     /// Handles row click events, managing selection state and invoking the <see cref="OnRowClick"/> callback.
     /// </summary>
-    /// <param name="item">The item associated with the clicked row.</param>
-    private async Task OnRowClickHandler(TItem item)
+    /// <param name="click">The clicked row's item and whether the Shift key was held during the click.</param>
+    private async Task OnRowClickHandler((TItem Item, bool ShiftKey) click)
     {
         if (EnableSelection)
         {
-            await ToggleSelectionAsync(item);
+            await ToggleSelectionAsync(click.Item, click.ShiftKey);
         }
 
         if (OnRowClick.HasDelegate)
         {
-            await OnRowClick.InvokeAsync(item);
+            await OnRowClick.InvokeAsync(click.Item);
         }
     }
 
@@ -671,18 +669,28 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     private bool IsItemSelected(TItem item) => _selectedItems.Contains(item);
 
     /// <summary>
-    /// Toggles the selection state of <paramref name="item"/>. If the Shift key is currently held
-    /// and a prior selection anchor exists, selects the contiguous range in the current view
-    /// between the anchor and <paramref name="item"/> instead, notifying
-    /// <see cref="SelectedItemsChanged"/> exactly once for the whole batch.
+    /// Toggles the selection state of <paramref name="item"/> and makes it the selection anchor
+    /// for a later range selection. Notifies <see cref="SelectedItemsChanged"/> once.
+    /// </summary>
+    /// <param name="item">The item to toggle.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="item"/> is null.</exception>
+    public Task ToggleSelectionAsync(TItem item) => ToggleSelectionAsync(item, extendRange: false);
+
+    /// <summary>
+    /// Toggles <paramref name="item"/>, or when <paramref name="extendRange"/> is <see langword="true"/>
+    /// and an anchor exists, adds every item in the current view between the anchor and
+    /// <paramref name="item"/> (inclusive, in either direction). The item becomes the new anchor.
+    /// If the anchor is not in the current view (for example after paging or sorting), the range path
+    /// falls back to toggling <paramref name="item"/>. Notifies <see cref="SelectedItemsChanged"/> once.
     /// </summary>
     /// <param name="item">The item that was clicked.</param>
+    /// <param name="extendRange"><see langword="true"/> to select the range from the anchor; otherwise <see langword="false"/> to toggle only <paramref name="item"/>.</param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="item"/> is null.</exception>
-    public async Task ToggleSelectionAsync(TItem item)
+    internal async Task ToggleSelectionAsync(TItem item, bool extendRange)
     {
         ArgumentNullException.ThrowIfNull(item);
 
-        if (_isShiftKeyPressed && _lastSelectedItem is not null)
+        if (extendRange && _lastSelectedItem is not null)
         {
             SelectRange(_lastSelectedItem, item);
         }
@@ -754,7 +762,7 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     /// <param name="to">The range's terminal item.</param>
     private void SelectRange(TItem from, TItem to)
     {
-        var view = _currentViewData.ToList();
+        var view = _currentViewData;
         var startIndex = view.IndexOf(from);
         var endIndex = view.IndexOf(to);
 
@@ -772,30 +780,6 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
         for (var i = lower; i <= upper; i++)
         {
             _selectedItems.Add(view[i]);
-        }
-    }
-
-    /// <summary>
-    /// Handles key down events to track Shift key state for range selection.
-    /// </summary>
-    /// <param name="args">The keyboard event arguments.</param>
-    private void OnKeyDown(KeyboardEventArgs args)
-    {
-        if (args.Key == "Shift")
-        {
-            _isShiftKeyPressed = true;
-        }
-    }
-
-    /// <summary>
-    /// Handles key up events to reset Shift key state.
-    /// </summary>
-    /// <param name="args">The keyboard event arguments.</param>
-    private void OnKeyUp(KeyboardEventArgs args)
-    {
-        if (args.Key == "Shift")
-        {
-            _isShiftKeyPressed = false;
         }
     }
 

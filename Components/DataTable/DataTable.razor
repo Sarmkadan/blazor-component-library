@@ -4,7 +4,7 @@
 @using Microsoft.AspNetCore.Components.Web.Virtualization
 @typeparam TItem
 
-<div @attributes="RootAttributes" class="@(BuildCssClass())" @onkeydown="OnKeyDown" @onkeyup="OnKeyUp" tabindex="0" style="outline: none;">
+<div @attributes="RootAttributes" class="@(BuildCssClass())" tabindex="0" style="outline: none;">
 @if (_currentViewData.Any())
 {
 <table class="bcl-data-table">
@@ -17,14 +17,14 @@
 @if (_useVirtualization)
 {
 <Virtualize TItem="TItem" Items="_currentViewData" Context="item">
-<DataTableRow TItem="TItem" @key="item" Item="item" IsSelected="IsItemSelected(item)" RowTemplate="RowTemplate" OnRowClick="OnRowClickHandler" />
+<DataTableRow TItem="TItem" @key="item" Item="item" IsSelected="IsItemSelected(item)" RowTemplate="RowTemplate" OnRowClickWithShift="OnRowClickHandler" />
 </Virtualize>
 }
 else
 {
 @foreach (var item in _currentViewData)
 {
-<DataTableRow TItem="TItem" @key="item" Item="item" IsSelected="IsItemSelected(item)" RowTemplate="RowTemplate" OnRowClick="OnRowClickHandler" />
+<DataTableRow TItem="TItem" @key="item" Item="item" IsSelected="IsItemSelected(item)" RowTemplate="RowTemplate" OnRowClickWithShift="OnRowClickHandler" />
 }
 }
 </tbody>
