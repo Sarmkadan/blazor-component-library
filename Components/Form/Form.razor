@@ -2,7 +2,10 @@
 @typeparam TModel
 
 <form @attributes="RootAttributes" class="@(BuildCssClass("bcl-form"))" @onsubmit="HandleSubmit">
-    @ChildContent
+    @* InputBase caches the EditContext it receives, so a new EditContext (after SetModel) needs fresh child instances. *@
+    <CascadingValue @key="_editContext" Value="_editContext" IsFixed="false">
+        @ChildContent
+    </CascadingValue>
     <button type="submit">Submit</button>
 </form>
 

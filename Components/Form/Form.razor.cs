@@ -16,6 +16,7 @@ public sealed partial class Form<TModel> : LibraryComponentBase, IForm<TModel>, 
     private IReadOnlyList<ValidationResult> _validationErrors = Array.Empty<ValidationResult>();
     private bool _isDirty;
     private EditContext? _editContext;
+    private ValidationMessageStore? _validationStore;
 
     /// <summary>Gets or sets the content rendered inside the form element.</summary>
     [Parameter]
@@ -62,7 +63,7 @@ public sealed partial class Form<TModel> : LibraryComponentBase, IForm<TModel>, 
         _model = model ?? new TModel();
         _validationErrors = Array.Empty<ValidationResult>();
         _isDirty = false;
-        _editContext = null;
+        CreateEditContext();
         NotifyStateChanged(); // Notify Blazor that the component state has changed
     }
 
@@ -102,13 +103,29 @@ public sealed partial class Form<TModel> : LibraryComponentBase, IForm<TModel>, 
     }
 
     /// <summary>
+    /// Creates a new EditContext for the current model, replacing and unsubscribing from the previous one,
+    /// together with the validation store that mirrors <see cref="Validate"/> results into it.
+    /// </summary>
+    private void CreateEditContext()
+    {
+        if (_editContext != null)
+        {
+            _editContext.OnFieldChanged -= HandleFieldChanged;
+        }
+
+        _editContext = new EditContext(_model!);
+        _editContext.OnFieldChanged += HandleFieldChanged;
+        _validationStore = new ValidationMessageStore(_editContext);
+    }
+
+    /// <summary>
     /// Handles field changes and marks the form as dirty.
     /// </summary>
-    private void HandleFieldChanged(object? sender, FieldChangedEventArgs e)
+    private async void HandleFieldChanged(object? sender, FieldChangedEventArgs e)
     {
         _isDirty = true;
-        FieldsChanged.InvokeAsync();
         NotifyStateChanged();
+        await InvokeAsync(() => FieldsChanged.InvokeAsync());
     }
 
     /// <summary>
@@ -120,8 +137,7 @@ public sealed partial class Form<TModel> : LibraryComponentBase, IForm<TModel>, 
 
         if (_editContext == null || !object.Equals(_model, _editContext.Model))
         {
-            _editContext = new EditContext(_model!);
-            _editContext.OnFieldChanged += HandleFieldChanged;
+            CreateEditContext();
         }
     }
 
@@ -129,7 +145,8 @@ public sealed partial class Form<TModel> : LibraryComponentBase, IForm<TModel>, 
     /// Validates the current model against its
     /// <see cref="System.ComponentModel.DataAnnotations"/> attributes,
     /// including <see cref="IValidatableObject"/> implementations.
-    /// The results are exposed via <see cref="ValidationErrors"/> and <see cref="IsValid"/>.
+    /// The results are exposed via <see cref="ValidationErrors"/> and <see cref="IsValid"/>, and are also
+    /// pushed into the EditContext so <c>ValidationMessage</c> and <c>ValidationSummary</c> children display them.
     /// </summary>
     /// <returns>True if the model is valid, false otherwise.</returns>
     public Task<bool> Validate()
@@ -139,6 +156,20 @@ public sealed partial class Form<TModel> : LibraryComponentBase, IForm<TModel>, 
         var isValid = Validator.TryValidateObject(_model!, context, results, validateAllProperties: true);
 
         _validationErrors = results;
+        if (_editContext != null && _validationStore != null)
+        {
+            _validationStore.Clear();
+            foreach (var result in results)
+            {
+                foreach (var memberName in result.MemberNames.DefaultIfEmpty(string.Empty))
+                {
+                    _validationStore.Add(new FieldIdentifier(_model!, memberName), result.ErrorMessage ?? string.Empty);
+                }
+            }
+
+            _editContext.NotifyValidationStateChanged();
+        }
+
         NotifyStateChanged();
         return Task.FromResult(isValid);
     }
@@ -157,11 +188,20 @@ public sealed partial class Form<TModel> : LibraryComponentBase, IForm<TModel>, 
     }
 
     /// <summary>
-    /// Resets the form to its initial state, clearing any modifications.
+    /// Resets the form to its initial state: clears the dirty flag, the validation errors and the
+    /// per-field modified state. The model instance is kept.
     /// </summary>
     public void Reset()
     {
         _isDirty = false;
+        _validationErrors = Array.Empty<ValidationResult>();
+        if (_editContext != null && _validationStore != null)
+        {
+            _validationStore.Clear();
+            _editContext.MarkAsUnmodified();
+            _editContext.NotifyValidationStateChanged();
+        }
+
         NotifyStateChanged();
     }
 }

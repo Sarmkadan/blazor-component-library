@@ -4,7 +4,10 @@ using Bunit;
 using Xunit;
 using BlazorComponentLibrary.Components.Form;
 using FluentAssertions;
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Forms;
 using System.ComponentModel.DataAnnotations;
+using System.Linq.Expressions;
 using System.Threading.Tasks;
 
 /// <summary>
@@ -435,5 +438,138 @@ public sealed class FormRazorUnitTests : TestContext
         cut.Instance.Model.Name.Should().HaveLength(100);
         cut.Instance.Model.Count.Should().Be(1000);
         cut.Instance.Model.Age.Should().Be(120);
+    }
+
+    /// <summary>
+    /// Builds an <see cref="InputText"/> child bound to <paramref name="model"/>.Name.
+    /// </summary>
+    /// <param name="model">The model whose Name property the input is bound to.</param>
+    /// <returns>A render fragment that renders the input.</returns>
+    private RenderFragment InputTextFor(SimpleModel model) => builder =>
+    {
+        builder.OpenComponent<InputText>(0);
+        builder.AddAttribute(1, "Value", model.Name);
+        builder.AddAttribute(2, "ValueChanged", EventCallback.Factory.Create<string?>(this, value => { model.Name = value; }));
+        builder.AddAttribute(3, "ValueExpression", (Expression<Func<string?>>)(() => model.Name));
+        builder.CloseComponent();
+    };
+
+    /// <summary>
+    /// Builds a <see cref="ValidationMessage{TValue}"/> child that displays the errors of <paramref name="model"/>.Name.
+    /// </summary>
+    /// <param name="model">The model whose Name property the message is attached to.</param>
+    /// <returns>A render fragment that renders the validation message.</returns>
+    private static RenderFragment ValidationMessageFor(ValidatedModel model) => builder =>
+    {
+        builder.OpenComponent<ValidationMessage<string?>>(0);
+        builder.AddAttribute(1, "For", (Expression<Func<string?>>)(() => model.Name));
+        builder.CloseComponent();
+    };
+
+    /// <summary>
+    /// Verifies that an InputText child renders inside the form without a missing cascading EditContext error.
+    /// </summary>
+    [Fact]
+    public void InputTextChild_Renders_WithoutException()
+    {
+        // Arrange
+        var model = new SimpleModel();
+
+        // Act
+        var cut = RenderComponent<Form<SimpleModel>>(parameters => parameters
+            .Add(p => p.ChildContent, InputTextFor(model)));
+
+        // Assert
+        cut.Find("input").Should().NotBeNull();
+        cut.Instance.IsDirty.Should().BeFalse();
+    }
+
+    /// <summary>
+    /// Verifies that typing into an InputText child marks the form dirty and fires FieldsChanged exactly once.
+    /// </summary>
+    [Fact]
+    public async Task InputTextChange_SetsIsDirty_AndFiresFieldsChangedOnce()
+    {
+        // Arrange
+        var model = new SimpleModel();
+        var fieldsChangedCount = 0;
+        var cut = RenderComponent<Form<SimpleModel>>(parameters => parameters
+            .Add(p => p.ChildContent, InputTextFor(model))
+            .Add(p => p.FieldsChanged, EventCallback.Factory.Create(this, () => { fieldsChangedCount++; })));
+        await cut.InvokeAsync(() => cut.Instance.SetModel(model));
+
+        // Act
+        cut.Find("input").Change("typed");
+
+        // Assert
+        cut.Instance.IsDirty.Should().BeTrue();
+        cut.WaitForAssertion(() => fieldsChangedCount.Should().Be(1));
+        model.Name.Should().Be("typed");
+    }
+
+    /// <summary>
+    /// Verifies that SetModel re-enables dirty tracking immediately after a previous edit cleared it.
+    /// </summary>
+    [Fact]
+    public async Task SetModel_ReenablesDirtyTrackingImmediately()
+    {
+        // Arrange
+        var model = new SimpleModel();
+        var fieldsChangedCount = 0;
+        var cut = RenderComponent<Form<SimpleModel>>(parameters => parameters
+            .Add(p => p.ChildContent, InputTextFor(model))
+            .Add(p => p.FieldsChanged, EventCallback.Factory.Create(this, () => { fieldsChangedCount++; })));
+        await cut.InvokeAsync(() => cut.Instance.SetModel(model));
+        cut.Find("input").Change("first");
+
+        var nextModel = new SimpleModel();
+        await cut.InvokeAsync(() => cut.Instance.SetModel(nextModel));
+        cut.Instance.IsDirty.Should().BeFalse();
+
+        // Act
+        cut.Find("input").Change("second");
+
+        // Assert
+        cut.Instance.IsDirty.Should().BeTrue();
+        cut.WaitForAssertion(() => fieldsChangedCount.Should().Be(2));
+    }
+
+    /// <summary>
+    /// Verifies that Reset clears validation errors so IsValid returns true again.
+    /// </summary>
+    [Fact]
+    public async Task Reset_ClearsValidationErrors()
+    {
+        // Arrange
+        var cut = RenderComponent<Form<ValidatedModel>>();
+        cut.Instance.SetModel(new ValidatedModel { Name = null, Count = 0, Age = 30 });
+        await cut.InvokeAsync(() => cut.Instance.Validate());
+        cut.Instance.IsValid.Should().BeFalse();
+
+        // Act
+        cut.Instance.Reset();
+
+        // Assert
+        cut.Instance.ValidationErrors.Should().BeEmpty();
+        cut.Instance.IsValid.Should().BeTrue();
+    }
+
+    /// <summary>
+    /// Verifies that a ValidationMessage child shows the Required error after a failed form submit.
+    /// </summary>
+    [Fact]
+    public async Task ValidationMessageChild_ShowsRequiredError_AfterFailedSubmit()
+    {
+        // Arrange
+        var model = new ValidatedModel { Name = null, Count = 0, Age = 30 };
+        var cut = RenderComponent<Form<ValidatedModel>>(parameters => parameters
+            .Add(p => p.ChildContent, ValidationMessageFor(model)));
+        await cut.InvokeAsync(() => cut.Instance.SetModel(model));
+
+        // Act
+        cut.Find("form").Submit();
+
+        // Assert
+        cut.WaitForAssertion(() => cut.Markup.Should().Contain("Name is required"));
     }
 }
