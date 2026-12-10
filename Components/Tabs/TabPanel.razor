@@ -5,7 +5,7 @@
 
 @implements IDisposable
 
-<div @attributes="RootAttributes" class="@(BuildCssClass("tab-panel"))" style="display: @(IsActive ? "block" : "none");">
+<div @attributes="RootAttributes" id="@PanelId" role="tabpanel" aria-labelledby="@TabId" class="@(BuildCssClass("tab-panel"))" style="display: @(IsActive ? "block" : "none");">
     @ChildContent
 </div>
 
