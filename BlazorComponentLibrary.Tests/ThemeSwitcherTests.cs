@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 using BlazorComponentLibrary.Components.ThemeSwitcher;
+using BlazorComponentLibrary.Exceptions;
 using BlazorComponentLibrary.Services;
 
 /// <summary>
@@ -126,17 +127,18 @@ public sealed class ThemeSwitcherTests : TestContext
     }
 
     /// <summary>
-    /// Verifies that clicking Light theme button calls ThemeService.SetTheme with Light.
+    /// Verifies that clicking Light theme button calls ThemeService.SetThemeAsync once with Light.
     /// </summary>
     [Fact]
-    public void ClickLightButton_CallsSetThemeWithLight()
+    public void ClickLightButton_CallsSetThemeAsyncWithLight()
     {
         // Arrange
         var mockThemeService = new Mock<IThemeService>();
         mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
         ThemeMode? capturedTheme = null;
-        mockThemeService.Setup(x => x.SetTheme(It.IsAny<ThemeMode>()))
-            .Callback<ThemeMode>(theme => capturedTheme = theme);
+        mockThemeService.Setup(x => x.SetThemeAsync(It.IsAny<ThemeMode>()))
+            .Callback<ThemeMode>(theme => capturedTheme = theme)
+            .Returns(Task.CompletedTask);
 
         // Act
         Services.AddSingleton(mockThemeService.Object);
@@ -146,21 +148,22 @@ public sealed class ThemeSwitcherTests : TestContext
 
         // Assert
         Assert.Equal(ThemeMode.Light, capturedTheme);
-        mockThemeService.Verify(x => x.SetTheme(ThemeMode.Light), Times.Once);
+        mockThemeService.Verify(x => x.SetThemeAsync(ThemeMode.Light), Times.Once);
     }
 
     /// <summary>
-    /// Verifies that clicking System theme button calls ThemeService.SetTheme with System.
+    /// Verifies that clicking System theme button calls ThemeService.SetThemeAsync once with System.
     /// </summary>
     [Fact]
-    public void ClickSystemButton_CallsSetThemeWithSystem()
+    public void ClickSystemButton_CallsSetThemeAsyncWithSystem()
     {
         // Arrange
         var mockThemeService = new Mock<IThemeService>();
         mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.Light);
         ThemeMode? capturedTheme = null;
-        mockThemeService.Setup(x => x.SetTheme(It.IsAny<ThemeMode>()))
-            .Callback<ThemeMode>(theme => capturedTheme = theme);
+        mockThemeService.Setup(x => x.SetThemeAsync(It.IsAny<ThemeMode>()))
+            .Callback<ThemeMode>(theme => capturedTheme = theme)
+            .Returns(Task.CompletedTask);
 
         // Act
         Services.AddSingleton(mockThemeService.Object);
@@ -170,21 +173,22 @@ public sealed class ThemeSwitcherTests : TestContext
 
         // Assert
         Assert.Equal(ThemeMode.System, capturedTheme);
-        mockThemeService.Verify(x => x.SetTheme(ThemeMode.System), Times.Once);
+        mockThemeService.Verify(x => x.SetThemeAsync(ThemeMode.System), Times.Once);
     }
 
     /// <summary>
-    /// Verifies that clicking Dark theme button calls ThemeService.SetTheme with Dark.
+    /// Verifies that clicking Dark theme button calls ThemeService.SetThemeAsync once with Dark.
     /// </summary>
     [Fact]
-    public void ClickDarkButton_CallsSetThemeWithDark()
+    public void ClickDarkButton_CallsSetThemeAsyncWithDark()
     {
         // Arrange
         var mockThemeService = new Mock<IThemeService>();
         mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
         ThemeMode? capturedTheme = null;
-        mockThemeService.Setup(x => x.SetTheme(It.IsAny<ThemeMode>()))
-            .Callback<ThemeMode>(theme => capturedTheme = theme);
+        mockThemeService.Setup(x => x.SetThemeAsync(It.IsAny<ThemeMode>()))
+            .Callback<ThemeMode>(theme => capturedTheme = theme)
+            .Returns(Task.CompletedTask);
 
         // Act
         Services.AddSingleton(mockThemeService.Object);
@@ -194,21 +198,18 @@ public sealed class ThemeSwitcherTests : TestContext
 
         // Assert
         Assert.Equal(ThemeMode.Dark, capturedTheme);
-        mockThemeService.Verify(x => x.SetTheme(ThemeMode.Dark), Times.Once);
+        mockThemeService.Verify(x => x.SetThemeAsync(ThemeMode.Dark), Times.Once);
     }
 
     /// <summary>
-    /// Verifies that clicking theme button updates active state.
+    /// Verifies that clicking a theme button updates the active state through the real ThemeService change notification.
     /// </summary>
     [Fact]
     public void ClickThemeButton_UpdatesActiveState()
     {
         // Arrange
-        var mockThemeService = new Mock<IThemeService>();
-        mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
-
-        // Act
-        Services.AddSingleton(mockThemeService.Object);
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        Services.AddSingleton<IThemeService>(sp => new ThemeService(sp.GetRequiredService<IJSRuntime>()));
         var cut = RenderComponent<ThemeSwitcher>();
 
         // Initially System should be active
@@ -216,9 +217,8 @@ public sealed class ThemeSwitcherTests : TestContext
         Assert.False(cut.Instance.IsActive(ThemeMode.Light));
         Assert.False(cut.Instance.IsActive(ThemeMode.Dark));
 
-        // Click Light theme
-        var lightButton = cut.FindAll("button")[0];
-        lightButton.Click();
+        // Act
+        cut.FindAll("button")[0].Click(); // Light
 
         // Assert - Light should now be active
         Assert.True(cut.Instance.IsActive(ThemeMode.Light));
@@ -244,11 +244,18 @@ public sealed class ThemeSwitcherTests : TestContext
         var cut = RenderComponent<ThemeSwitcher>();
 
         // Assert
+        // Buttons are ordered Light, System, Dark, which differs from the ThemeMode enum order.
+        var activeIndex = currentTheme switch
+        {
+            ThemeMode.Light => 0,
+            ThemeMode.System => 1,
+            _ => 2,
+        };
         var buttons = cut.FindAll("button");
         for (int i = 0; i < buttons.Count; i++)
         {
             var button = buttons[i];
-            var expectedPressed = (i == (int)currentTheme).ToString().ToLower();
+            var expectedPressed = (i == activeIndex).ToString().ToLower();
             Assert.Equal(expectedPressed, button.GetAttribute("aria-pressed"));
         }
     }
@@ -468,134 +475,109 @@ public sealed class ThemeSwitcherTests : TestContext
     }
 
     /// <summary>
-    /// Verifies that switching theme calls the JS interop persistence layer with the exact expected theme key string.
+    /// Verifies that a first render with no stored preference leaves the theme at System and does not persist anything.
     /// </summary>
     [Fact]
-    public void SwitchTheme_CallsLocalStorageSetItemWithCorrectKey()
+    public void FirstRender_NoStoredValue_LeavesSystemAndDoesNotPersist()
     {
         // Arrange
-        var mockThemeService = new Mock<IThemeService>();
-        mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
-
-        var mockJsRuntime = new Mock<IJSRuntime>();
-        mockJsRuntime.Setup(x => x.InvokeVoidAsync(
-            "localStorage.setItem",
-            It.IsAny<CancellationToken>(),
-            It.Is<object?[]>(a => a != null && a.Length == 2 && a[0]!.ToString() == "bcl-theme" && a[1]!.ToString() == "Dark")))
-            .Returns(ValueTask.CompletedTask);
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        JSInterop.Setup<string?>("eval", IsGetItem).SetResult(null);
+        Services.AddSingleton<IThemeService>(sp => new ThemeService(sp.GetRequiredService<IJSRuntime>()));
 
         // Act
-        Services.AddSingleton(mockThemeService.Object);
-        Services.AddSingleton(mockJsRuntime.Object);
-        var cut = RenderComponent<ThemeSwitcher>();
-        var darkButton = cut.FindAll("button")[2];
-        darkButton.Click();
-
-        // Assert
-        mockJsRuntime.Verify(
-            x => x.InvokeVoidAsync(
-                "localStorage.setItem",
-                It.IsAny<CancellationToken>(),
-                It.Is<object?[]>(a => a != null && a.Length == 2 && a[0]!.ToString() == "bcl-theme" && a[1]!.ToString() == "Dark")),
-            Times.Once);
-    }
-
-    /// <summary>
-    /// Verifies that on component initialization, an invalid or unrecognized persisted theme value falls back to a documented default.
-    /// </summary>
-    [Fact]
-    public void LoadAndApplyThemeAsync_InvalidStoredValue_FallsBackToDefault()
-    {
-        // Arrange
-        var mockThemeService = new Mock<IThemeService>();
-        mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
-        ThemeMode? capturedTheme = null;
-        mockThemeService.Setup(x => x.SetTheme(It.IsAny<ThemeMode>()))
-            .Callback<ThemeMode>(theme => capturedTheme = theme);
-
-        var mockJsRuntime = new Mock<IJSRuntime>();
-        mockJsRuntime.Setup(x => x.InvokeAsync<string?>(
-            "localStorage.getItem",
-            It.IsAny<CancellationToken>(),
-            It.Is<object?[]>(a => a != null && a.Length == 1 && a[0]!.ToString() == "bcl-theme")))
-            .ReturnsAsync("purple"); // Invalid theme
-        mockJsRuntime.Setup(x => x.InvokeAsync<bool>(
-            "eval",
-            It.IsAny<CancellationToken>(),
-            It.Is<object?[]>(a => a != null && a.Length == 1 && a[0]!.ToString()!.Contains("prefers-color-scheme"))))
-            .ReturnsAsync(false); // Fallback to Light
-
-        // Act
-        Services.AddSingleton(mockThemeService.Object);
-        Services.AddSingleton(mockJsRuntime.Object);
         var cut = RenderComponent<ThemeSwitcher>();
 
         // Assert
-        Assert.Equal(ThemeMode.Light, capturedTheme);
-    }
-
-    /// <summary>
-    /// Verifies that the system theme option correctly reflects prefers-color-scheme media query changes.
-    /// </summary>
-    [Fact]
-    public void SystemTheme_ReflectsPrefersColorScheme()
-    {
-        // Arrange
-        var mockThemeService = new Mock<IThemeService>();
-        mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
-
-        var mockJsRuntime = new Mock<IJSRuntime>();
-        mockJsRuntime.Setup(x => x.InvokeAsync<string?>(
-            "localStorage.getItem",
-            It.IsAny<CancellationToken>(),
-            It.Is<object?[]>(a => a != null && a.Length == 1 && a[0]!.ToString() == "bcl-theme")))
-            .ReturnsAsync((string?)null); // No stored value
-        mockJsRuntime.Setup(x => x.InvokeAsync<bool>(
-            "eval",
-            It.IsAny<CancellationToken>(),
-            It.Is<object?[]>(a => a != null && a.Length == 1 && a[0]!.ToString()!.Contains("prefers-color-scheme"))))
-            .ReturnsAsync(true); // System prefers Dark
-
-        // Act
-        Services.AddSingleton(mockThemeService.Object);
-        Services.AddSingleton(mockJsRuntime.Object);
-        var cut = RenderComponent<ThemeSwitcher>();
-
-        // Assert
-        Assert.Equal(ThemeMode.Dark, mockThemeService.Object.CurrentTheme);
-    }
-
-    /// <summary>
-    /// Verifies that rapid repeated toggling doesn't leave the component and the persisted value out of sync.
-    /// </summary>
-    [Fact]
-    public void RapidToggling_LastWriteWins()
-    {
-        // Arrange
-        var mockThemeService = new Mock<IThemeService>();
-        mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
-        var capturedThemes = new List<string>();
-        var mockJsRuntime = new Mock<IJSRuntime>();
-        mockJsRuntime.Setup(x => x.InvokeVoidAsync(
-            "localStorage.setItem",
-            It.IsAny<CancellationToken>(),
-            It.Is<object?[]>(a => a != null && a.Length == 2 && a[0]!.ToString() == "bcl-theme")))
-            .Callback<object?[]>(a => capturedThemes.Add(a[1]!.ToString()!))
-            .Returns(ValueTask.CompletedTask);
-
-        // Act
-        Services.AddSingleton(mockThemeService.Object);
-        Services.AddSingleton(mockJsRuntime.Object);
-        var cut = RenderComponent<ThemeSwitcher>();
-
-        // Rapidly click buttons
-        cut.FindAll("button")[0].Click(); // Light
-        cut.FindAll("button")[2].Click(); // Dark
-        cut.FindAll("button")[1].Click(); // System
-
-        // Assert
-        Assert.Equal(3, capturedThemes.Count);
-        Assert.Equal("System", capturedThemes.Last());
+        Assert.Equal(ThemeMode.System, Services.GetRequiredService<IThemeService>().CurrentTheme);
         Assert.True(cut.Instance.IsActive(ThemeMode.System));
+        Assert.DoesNotContain(JSInterop.Invocations, IsSetItem);
     }
+
+    /// <summary>
+    /// Verifies that a stored value that is not a defined ThemeMode (e.g. "42") is ignored and the theme stays at System.
+    /// </summary>
+    [Fact]
+    public void FirstRender_InvalidStoredValue_IsIgnored()
+    {
+        // Arrange
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        JSInterop.Setup<string?>("eval", IsGetItem).SetResult("42");
+        Services.AddSingleton<IThemeService>(sp => new ThemeService(sp.GetRequiredService<IJSRuntime>()));
+
+        // Act
+        RenderComponent<ThemeSwitcher>();
+
+        // Assert
+        Assert.Equal(ThemeMode.System, Services.GetRequiredService<IThemeService>().CurrentTheme);
+        Assert.DoesNotContain(JSInterop.Invocations, IsSetItem);
+    }
+
+    /// <summary>
+    /// Verifies that a stored, valid preference is restored on first render via ThemeService.LoadThemeAsync.
+    /// </summary>
+    [Fact]
+    public void FirstRender_StoredDark_RestoresDarkTheme()
+    {
+        // Arrange
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        JSInterop.Setup<string?>("eval", IsGetItem).SetResult("Dark");
+        Services.AddSingleton<IThemeService>(sp => new ThemeService(sp.GetRequiredService<IJSRuntime>()));
+
+        // Act
+        var cut = RenderComponent<ThemeSwitcher>();
+
+        // Assert
+        Assert.Equal(ThemeMode.Dark, Services.GetRequiredService<IThemeService>().CurrentTheme);
+        Assert.True(cut.Instance.IsActive(ThemeMode.Dark));
+    }
+
+    /// <summary>
+    /// Verifies that a failure while loading the persisted theme does not escape the component's first render.
+    /// </summary>
+    [Fact]
+    public void FirstRender_LoadThemeFails_DoesNotThrow()
+    {
+        // Arrange
+        var mockThemeService = new Mock<IThemeService>();
+        mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
+        mockThemeService.Setup(x => x.LoadThemeAsync())
+            .ThrowsAsync(new ThemeServiceException("JS unavailable"));
+
+        // Act
+        Services.AddSingleton(mockThemeService.Object);
+        var exception = Record.Exception(() => RenderComponent<ThemeSwitcher>());
+
+        // Assert
+        Assert.Null(exception);
+    }
+
+    /// <summary>
+    /// Verifies that clicking a mode persists it exactly once through ThemeService, with no extra localStorage write from the component.
+    /// </summary>
+    [Fact]
+    public void ClickMode_PersistsOnlyThroughThemeService()
+    {
+        // Arrange
+        JSInterop.Mode = JSRuntimeMode.Loose;
+        var mockThemeService = new Mock<IThemeService>();
+        mockThemeService.SetupGet(x => x.CurrentTheme).Returns(ThemeMode.System);
+        mockThemeService.Setup(x => x.SetThemeAsync(ThemeMode.Dark)).Returns(Task.CompletedTask);
+
+        // Act
+        Services.AddSingleton(mockThemeService.Object);
+        var cut = RenderComponent<ThemeSwitcher>();
+        cut.FindAll("button")[2].Click();
+
+        // Assert
+        mockThemeService.Verify(x => x.SetThemeAsync(ThemeMode.Dark), Times.Once);
+        mockThemeService.Verify(x => x.SetTheme(It.IsAny<ThemeMode>()), Times.Never);
+        Assert.DoesNotContain(JSInterop.Invocations, IsSetItem);
+    }
+
+    private static bool IsGetItem(JSRuntimeInvocation inv) =>
+        inv.Arguments.Count == 1 && inv.Arguments[0] as string == "localStorage.getItem('bcl-theme')";
+
+    private static bool IsSetItem(JSRuntimeInvocation inv) =>
+        inv.Arguments.Count == 1 && inv.Arguments[0] is string js && js.Contains("localStorage.setItem");
 }

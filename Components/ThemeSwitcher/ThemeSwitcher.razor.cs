@@ -2,6 +2,7 @@ namespace BlazorComponentLibrary.Components.ThemeSwitcher;
 
 using System;
 using System.Threading.Tasks;
+using BlazorComponentLibrary.Exceptions;
 using BlazorComponentLibrary.Services;
 using Microsoft.AspNetCore.Components;
 using Microsoft.JSInterop;
@@ -16,9 +17,6 @@ public sealed partial class ThemeSwitcher : LibraryComponentBase, IThemeSwitcher
 {
     [Inject]
     private IThemeService ThemeService { get; set; } = default!;
-
-    [Inject]
-    private IJSRuntime JSRuntime { get; set; } = default!;
 
     /// <inheritdoc/>
     [Parameter]
@@ -37,12 +35,9 @@ public sealed partial class ThemeSwitcher : LibraryComponentBase, IThemeSwitcher
     }
 
     /// <summary>
-    /// Performs JavaScript interop after the component is rendered for the first time.
-    /// Reads any persisted theme from <c>localStorage</c> and, if none is found,
-    /// falls back to the browser's <c>prefers-color-scheme</c> media query.
-    /// This method is safe for prerendering scenarios – any JS interop failures are
-    /// caught and ignored, allowing the component to render without a theme until
-    /// the client side becomes available.
+    /// Restores the persisted theme once the component has rendered on the client.
+    /// When nothing is stored, the current mode is left at <see cref="ThemeMode.System"/>.
+    /// JS interop failures are swallowed so the component stays usable when JS is unavailable.
     /// </summary>
     /// <param name="firstRender">True if this is the first render.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
@@ -50,74 +45,37 @@ public sealed partial class ThemeSwitcher : LibraryComponentBase, IThemeSwitcher
     {
         if (firstRender)
         {
-            await LoadAndApplyThemeAsync();
+            await LoadPersistedThemeAsync();
         }
 
         await base.OnAfterRenderAsync(firstRender);
     }
 
-    /// <summary>
-    /// Loads a persisted theme from <c>localStorage</c> (if present) and applies it.
-    /// If no persisted value exists, falls back to the browser's
-    /// <c>prefers-color-scheme</c> media query. All JavaScript interop calls are
-    /// wrapped in <c>try/catch</c> blocks to avoid exceptions during prerendering.
-    /// </summary>
-    /// <returns>A task that represents the asynchronous operation.</returns>
-    private async Task LoadAndApplyThemeAsync()
+    private async Task LoadPersistedThemeAsync()
     {
-        // Try to read a persisted theme from localStorage.
         try
         {
-            var stored = await JSRuntime.InvokeAsync<string?>("localStorage.getItem", "bcl-theme");
-            if (!string.IsNullOrWhiteSpace(stored) &&
-                Enum.TryParse<ThemeMode>(stored, ignoreCase: true, out var parsed))
-            {
-                ThemeService.SetTheme(parsed);
-                return;
-            }
+            await ThemeService.LoadThemeAsync();
+        }
+        catch (ThemeServiceException)
+        {
+            // Local storage is unreadable (e.g. JS disconnected or blocked). Keep the current theme.
         }
         catch (JSException)
         {
-            // JS interop not available (e.g., prerender). Continue to fallback.
-        }
-
-        // No stored value – fall back to prefers-color-scheme.
-        try
-        {
-            var prefersDark = await JSRuntime.InvokeAsync<bool>(
-                "eval",
-                "window.matchMedia('(prefers-color-scheme: dark)').matches");
-
-            var fallback = prefersDark ? ThemeMode.Dark : ThemeMode.Light;
-            ThemeService.SetTheme(fallback);
-        }
-        catch (JSException)
-        {
-            // If even this fails, default to Light.
-            ThemeService.SetTheme(ThemeMode.Light);
+            // JS interop is unavailable. Keep the current theme.
         }
     }
 
     private void OnThemeChanged(ThemeMode _) => InvokeAsync(StateHasChanged);
 
     /// <summary>
-    /// Selects the specified <paramref name="mode"/> and persists the choice in
-    /// <c>localStorage</c>. Any JavaScript interop failures are ignored to keep the
-    /// component functional during prerendering.
+    /// Applies the specified <paramref name="mode"/> through <see cref="IThemeService.SetThemeAsync"/>,
+    /// which also persists the choice.
     /// </summary>
     /// <param name="mode">The theme mode to apply.</param>
-    private void Select(ThemeMode mode)
-    {
-        ThemeService.SetTheme(mode);
-        try
-        {
-            _ = JSRuntime.InvokeVoidAsync("localStorage.setItem", "bcl-theme", mode.ToString());
-        }
-        catch (JSException)
-        {
-            // Ignore failures (e.g., prerendering).
-        }
-    }
+    /// <returns>A task that completes once the theme has been applied and persisted.</returns>
+    private Task Select(ThemeMode mode) => ThemeService.SetThemeAsync(mode);
 
     internal bool IsActive(ThemeMode mode) => ThemeService.CurrentTheme == mode;
 
