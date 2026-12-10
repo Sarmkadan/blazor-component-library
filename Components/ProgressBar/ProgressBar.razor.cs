@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.AspNetCore.Components;
 
 namespace BlazorComponentLibrary.Components.ProgressBar;
@@ -66,12 +67,12 @@ public sealed partial class ProgressBar : LibraryComponentBase, IProgressBar
 
         if (Max <= 0)
         {
-            return "0";
+            return "0%";
         }
 
         var clampedValue = Value < 0 ? 0 : Value;
         var progress = Math.Min(clampedValue / Max * 100, 100);
-        return $"{progress}%";
+        return progress.ToString("0.##", CultureInfo.InvariantCulture) + "%";
     }
 
     private string? GetAriaValueNow()
@@ -87,7 +88,7 @@ public sealed partial class ProgressBar : LibraryComponentBase, IProgressBar
         }
 
         var clampedValue = Value < 0 ? 0 : Value;
-        return Math.Min(clampedValue, Max).ToString();
+        return Math.Min(clampedValue, Max).ToString(CultureInfo.InvariantCulture);
     }
 
     private string? GetAriaValueMax()
@@ -97,7 +98,7 @@ public sealed partial class ProgressBar : LibraryComponentBase, IProgressBar
             return null;
         }
 
-        return Max <= 0 ? "100" : Max.ToString();
+        return Max <= 0 ? "100" : Max.ToString(CultureInfo.InvariantCulture);
     }
 
     private string? GetCssClasses() => BuildCssClass("bcl-progress-bar");
