@@ -10,7 +10,7 @@
                 <li class="bcl-pagination__item">
                     <button type="button"
                             class="bcl-pagination__button"
-                            disabled="@(CurrentPage <= 1)"
+                            disabled="@(_currentPage <= 1)"
                             @onclick="() => NavigateToPage(1)"
                             aria-label="Go to first page">
                         «
@@ -18,18 +18,15 @@
                 </li>
             }
 
-            @if (ShowPreviousPage)
-            {
-                <li class="bcl-pagination__item">
-                    <button type="button"
-                            class="bcl-pagination__button"
-                            disabled="@(CurrentPage <= 1)"
-                            @onclick="() => NavigateToPage(CurrentPage - 1)"
-                            aria-label="Go to previous page">
-                        ‹
-                    </button>
-                </li>
-            }
+            <li class="bcl-pagination__item">
+                <button type="button"
+                        class="bcl-pagination__button"
+                        disabled="@(_currentPage <= 1)"
+                        @onclick="() => NavigateToPage(_currentPage - 1)"
+                        aria-label="Go to previous page">
+                    ‹
+                </button>
+            </li>
 
             @foreach (var pageItem in PageItems)
             {
@@ -37,11 +34,11 @@
                 {
                     <li class="bcl-pagination__item">
                         <button type="button"
-                                class="bcl-pagination__button @(pageItem.Number == CurrentPage ? "bcl-pagination__button--active" : "")"
-                                disabled="@(pageItem.Number == CurrentPage)"
+                                class="bcl-pagination__button @(pageItem.Number == _currentPage ? "bcl-pagination__button--active" : "")"
+                                disabled="@(pageItem.Number == _currentPage)"
                                 @onclick="() => NavigateToPage(pageItem.Number)"
                                 aria-label="Go to page @pageItem.Number"
-                                aria-current="@(pageItem.Number == CurrentPage ? "page" : null)">
+                                aria-current="@(pageItem.Number == _currentPage ? "page" : null)">
                             @pageItem.Number
                         </button>
                     </li>
@@ -54,25 +51,22 @@
                 }
             }
 
-            @if (ShowNextPage)
-            {
-                <li class="bcl-pagination__item">
-                    <button type="button"
-                            class="bcl-pagination__button"
-                            disabled="@(CurrentPage >= TotalPages)"
-                            @onclick="() => NavigateToPage(CurrentPage + 1)"
-                            aria-label="Go to next page">
-                        ›
-                    </button>
-                </li>
-            }
+            <li class="bcl-pagination__item">
+                <button type="button"
+                        class="bcl-pagination__button"
+                        disabled="@(_currentPage >= TotalPages)"
+                        @onclick="() => NavigateToPage(_currentPage + 1)"
+                        aria-label="Go to next page">
+                    ›
+                </button>
+            </li>
 
             @if (ShowLastPage)
             {
                 <li class="bcl-pagination__item">
                     <button type="button"
                             class="bcl-pagination__button"
-                            disabled="@(CurrentPage >= TotalPages)"
+                            disabled="@(_currentPage >= TotalPages)"
                             @onclick="() => NavigateToPage(TotalPages)"
                             aria-label="Go to last page">
                         »
