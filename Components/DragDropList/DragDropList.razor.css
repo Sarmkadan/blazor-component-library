@@ -32,6 +32,25 @@
     border-color: var(--bcl-dnd-over-border, #3b82f6);
 }
 
+.bcl-dnd-item--grabbed {
+    background-color: var(--bcl-dnd-over-bg, #eff6ff);
+    border-color: var(--bcl-dnd-over-border, #3b82f6);
+    outline: 2px dashed var(--bcl-dnd-over-border, #3b82f6);
+    outline-offset: 2px;
+}
+
+.bcl-dnd-live {
+    border: 0;
+    clip: rect(0, 0, 0, 0);
+    height: 1px;
+    margin: -1px;
+    overflow: hidden;
+    padding: 0;
+    position: absolute;
+    white-space: nowrap;
+    width: 1px;
+}
+
 .bcl-dnd-item--invalid-drop {
     opacity: 0.6;
     filter: grayscale(30%);

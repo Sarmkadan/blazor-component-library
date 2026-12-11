@@ -5,18 +5,24 @@
     @foreach (var (item, index) in IndexedItems)
     {
         var capturedIndex = index;
-        <li class="bcl-dnd-item @(capturedIndex == _dragOverIndex ? "bcl-dnd-item--drag-over" : "") @(capturedIndex == _draggingIndex ? "bcl-dnd-item--dragging" : "") @(_dragOverIndex >= 0 && _dragOverListGroup != null && Group != null && !string.Equals(Group, _dragOverListGroup, StringComparison.Ordinal) ? "bcl-dnd-item--invalid-drop" : "")"
+        <li class="bcl-dnd-item @(capturedIndex == _dragOverIndex ? "bcl-dnd-item--drag-over" : "") @(capturedIndex == _draggingIndex ? "bcl-dnd-item--dragging" : "") @(_dragOverIndex >= 0 && _dragOverListGroup != null && Group != null && !string.Equals(Group, _dragOverListGroup, StringComparison.Ordinal) ? "bcl-dnd-item--invalid-drop" : "") @(capturedIndex == _keyboardGrabIndex ? "bcl-dnd-item--grabbed" : "")"
             draggable="@(Enabled ? "true" : "false")"
+            tabindex="@(capturedIndex == _focusableIndex ? 0 : -1)"
+            @ref="_itemElements[capturedIndex]"
             @ondragstart="() => HandleDragStart(capturedIndex)"
             @ondragover:preventDefault="true"
             @ondragover="() => HandleDragOver(capturedIndex, Group)"
             @ondrop="HandleDrop"
-            @ondragend="HandleDragEnd">
+            @ondragend="HandleDragEnd"
+            @onfocus="() => HandleItemFocus(capturedIndex)"
+            @onkeydown="e => HandleKeyDownAsync(capturedIndex, e)"
+            @onkeydown:preventDefault="_keyboardGrabIndex >= 0">
             <span class="bcl-dnd-handle" aria-hidden="true" title="Drag to reorder">⠿</span>
             @ItemTemplate(item)
         </li>
     }
 </ul>
+<div class="bcl-dnd-live" aria-live="polite" aria-atomic="true">@_liveMessage</div>
 
 @code {
     // Logic is in DragDropList.razor.cs
