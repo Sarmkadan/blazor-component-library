@@ -85,7 +85,9 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     private (int PageSize, bool EnableVirtualization, int VirtualizationThreshold, int MaxRows) _lastViewInputs = (10, false, 500, 5000);
     private DataTableItemsProvider<TItem>? _loadedProvider;
     private int _loadedPageSize;
+    private int _pageSize = 10;
     private int _pageIndex;
+    private int _localRowCount;
     private string? _sortProperty;
     private SortDirection _sortPropertyDirection = SortDirection.Ascending;
     private int _providerRequestVersion;
@@ -226,9 +228,19 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
 
     /// <summary>
     /// Gets or sets the number of items displayed per page when virtualization is disabled.
+    /// Changing it clamps <see cref="PageIndex"/> to the last page when the page count drops.
     /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when the value is zero or negative.</exception>
     [Parameter]
-    public int PageSize { get; set; } = 10;
+    public int PageSize
+    {
+        get => _pageSize;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _pageSize = value;
+        }
+    }
 
     /// <summary>
     /// When true, uses Blazor's Virtualize component to render only visible rows,
@@ -321,10 +333,46 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     public DataTableItemsProvider<TItem>? ItemsProvider { get; set; }
 
     /// <summary>
-    /// Gets the total number of rows reported by the most recent <see cref="ItemsProvider"/> response, across
-    /// all pages. Null when no provider is set or before its first response.
+    /// Gets the zero-based index of the page currently shown. Always 0 while virtualization renders the whole sorted set.
     /// </summary>
-    public int? TotalCount => _totalCount;
+    public int PageIndex => _pageIndex;
+
+    /// <summary>
+    /// Gets the number of pages at <see cref="PageSize"/> rows per page. It is 0 when there are no rows, or when a
+    /// provider is set and has not responded yet, and 1 while virtualization renders the whole sorted set.
+    /// </summary>
+    public int PageCount
+    {
+        get
+        {
+            var rows = TotalCount ?? 0;
+            if (rows == 0)
+            {
+                return 0;
+            }
+
+            if (_useVirtualization)
+            {
+                return 1;
+            }
+
+            return rows / PageSize + (rows % PageSize == 0 ? 0 : 1);
+        }
+    }
+
+    /// <summary>
+    /// Gets the total number of rows across all pages. Without <see cref="ItemsProvider"/> it is the row count of the
+    /// data passed to <see cref="SetData"/> (0 before any data). With a provider it is the count from the most recent
+    /// response, or null before the first response.
+    /// </summary>
+    public int? TotalCount => ItemsProvider is null ? _localRowCount : _totalCount;
+
+    /// <summary>
+    /// Raised with the new zero-based page index whenever the page changes, including when <see cref="SetData"/>,
+    /// <see cref="PageSize"/>, a sort or a provider reload moves the table to a different page. Not raised when the index stays the same.
+    /// </summary>
+    [Parameter]
+    public EventCallback<int> PageIndexChanged { get; set; }
 
     /// <summary>
     /// Sets the data source for the data table.
@@ -336,11 +384,13 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     {
         ArgumentNullException.ThrowIfNull(data);
         DataTableValidation.EnsureWithinMaxRows(data, MaxRows);
+        var previousPageIndex = _pageIndex;
         _data = data;
         _dataVersion++;
         _sortState.SetData(data);
         ApplyView();
         NotifyStateChanged();
+        _ = NotifyPageIndexChangedAsync(previousPageIndex);
     }
 
     /// <summary>
@@ -351,8 +401,10 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     public void Refresh()
     {
         DataTableValidation.EnsureWithinMaxRows(_data, MaxRows);
+        var previousPageIndex = _pageIndex;
         ApplyView();
         NotifyStateChanged();
+        _ = NotifyPageIndexChangedAsync(previousPageIndex);
     }
 
     /// <summary>
@@ -365,10 +417,13 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     public void SortBy(Func<TItem, object?> keySelector, SortDirection direction = SortDirection.Ascending)
     {
         ArgumentNullException.ThrowIfNull(keySelector);
+        var previousPageIndex = _pageIndex;
         _sortState.SortBy(keySelector, direction);
         _sortVersion++;
+        ResetLocalPageForSort();
         ApplyView();
         NotifyStateChanged();
+        _ = NotifyPageIndexChangedAsync(previousPageIndex);
     }
 
     /// <summary>
@@ -391,26 +446,30 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     /// </summary>
     public void ClearSort()
     {
+        var previousPageIndex = _pageIndex;
         _sortState.ClearSort();
         _sortVersion++;
+        ResetLocalPageForSort();
         ApplyView();
         NotifyStateChanged();
+        _ = NotifyPageIndexChangedAsync(previousPageIndex);
     }
 
     /// <summary>
-    /// Loads the page at <paramref name="pageIndex"/> from <see cref="ItemsProvider"/>. The page size is <see cref="PageSize"/>.
+    /// Moves to the page at <paramref name="pageIndex"/>. Without <see cref="ItemsProvider"/> the page is cut from the rows
+    /// given to <see cref="SetData"/>, and an index past the last page is clamped to it. With a provider the page is requested
+    /// from it. Has no effect while virtualization renders the whole sorted set. Raises <see cref="PageIndexChanged"/> when the page changes.
     /// </summary>
-    /// <param name="pageIndex">The zero-based index of the page to load.</param>
-    /// <returns>A task that completes when the page has been loaded and rendered.</returns>
+    /// <param name="pageIndex">The zero-based index of the page to show.</param>
+    /// <returns>A task that completes when the page has been shown (local data) or loaded and rendered (provider).</returns>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="pageIndex"/> is negative.</exception>
-    /// <exception cref="InvalidOperationException">Thrown when <see cref="ItemsProvider"/> is null.</exception>
     public Task GoToPageAsync(int pageIndex)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(pageIndex);
-        var provider = RequireItemsProvider();
 
-        _pageIndex = pageIndex;
-        return LoadPageAsync(provider);
+        return ItemsProvider is { } provider
+            ? LoadRemotePageAsync(provider, pageIndex)
+            : GoToLocalPageAsync(pageIndex);
     }
 
     /// <summary>
@@ -429,8 +488,7 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
 
         _sortProperty = propertyName;
         _sortPropertyDirection = direction;
-        _pageIndex = 0;
-        return LoadPageAsync(provider);
+        return LoadRemotePageAsync(provider, 0);
     }
 
     /// <summary>
@@ -478,6 +536,7 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
 
         // Only re-project the view when an input that shapes it actually changes
         var viewInputs = (PageSize, EnableVirtualization, VirtualizationThreshold, MaxRows);
+        var previousPageIndex = _pageIndex;
 
         // Switching from a provider back to SetData: the local view must be projected again.
         var providerRemoved = ItemsProvider is null && _loadedProvider is not null;
@@ -499,6 +558,8 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
             _pageVersion++;
             ApplyView();
         }
+
+        _ = NotifyPageIndexChangedAsync(previousPageIndex);
     }
 
     /// <inheritdoc/>
@@ -518,8 +579,7 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
 
         _loadedProvider = provider;
         _loadedPageSize = PageSize;
-        _pageIndex = 0;
-        await LoadPageAsync(provider);
+        await LoadRemotePageAsync(provider, 0);
     }
 
     /// <summary>
@@ -601,6 +661,7 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
 
         // Materialize once: the view is enumerated on every render and by selection logic.
         var sortedData = _sortState.ApplySort().ToList();
+        _localRowCount = sortedData.Count;
 
         // Virtualization is used when requested, or when a single non-virtualized page would
         // render more rows than VirtualizationThreshold allows. In that case the full sorted set is
@@ -608,8 +669,65 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
         _useVirtualization = EnableVirtualization
             || (PageSize > VirtualizationThreshold && sortedData.Count > VirtualizationThreshold);
 
-        _currentViewData = _useVirtualization ? sortedData : sortedData.Take(PageSize).ToList();
+        // Clamp to the last page so that shrinking the data or growing PageSize never leaves an empty page.
+        _pageIndex = _useVirtualization ? 0 : Math.Min(_pageIndex, Math.Max(0, PageCount - 1));
+        _currentViewData = _useVirtualization ? sortedData : sortedData.Skip(_pageIndex * PageSize).Take(PageSize).ToList();
     }
+
+    /// <summary>
+    /// Returns the local view to the first page after a sort change. Provider-backed pages are left to <see cref="SortByAsync"/>.
+    /// </summary>
+    private void ResetLocalPageForSort()
+    {
+        if (ItemsProvider is null)
+        {
+            _pageIndex = 0;
+        }
+    }
+
+    /// <summary>
+    /// Shows the page at <paramref name="pageIndex"/> of the local view. Does nothing while virtualization renders the whole sorted set.
+    /// </summary>
+    /// <param name="pageIndex">The zero-based index of the page to show; clamped to the last page.</param>
+    /// <returns>A task that completes when <see cref="PageIndexChanged"/> has been handled, or immediately when no handler is attached.</returns>
+    private Task GoToLocalPageAsync(int pageIndex)
+    {
+        if (_useVirtualization)
+        {
+            return Task.CompletedTask;
+        }
+
+        var previousPageIndex = _pageIndex;
+        _pageIndex = pageIndex;
+        ApplyView();
+        _pageVersion++;
+        NotifyStateChanged();
+        return NotifyPageIndexChangedAsync(previousPageIndex);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="pageIndex"/> the current page, raises <see cref="PageIndexChanged"/> if it changed, and loads it from <paramref name="provider"/>.
+    /// </summary>
+    /// <param name="provider">The provider to request the page from.</param>
+    /// <param name="pageIndex">The zero-based index of the page to load.</param>
+    /// <returns>A task that completes when the page has been loaded and rendered.</returns>
+    private async Task LoadRemotePageAsync(DataTableItemsProvider<TItem> provider, int pageIndex)
+    {
+        var previousPageIndex = _pageIndex;
+        _pageIndex = pageIndex;
+        await NotifyPageIndexChangedAsync(previousPageIndex);
+        await LoadPageAsync(provider);
+    }
+
+    /// <summary>
+    /// Raises <see cref="PageIndexChanged"/> with the current page index when it differs from <paramref name="previousPageIndex"/>.
+    /// </summary>
+    /// <param name="previousPageIndex">The page index before the change.</param>
+    /// <returns>The task returned by the callback, or a completed task when the page did not change or no handler is attached.</returns>
+    private Task NotifyPageIndexChangedAsync(int previousPageIndex) =>
+        _pageIndex != previousPageIndex && PageIndexChanged.HasDelegate
+            ? PageIndexChanged.InvokeAsync(_pageIndex)
+            : Task.CompletedTask;
 
     /// <summary>
     /// Returns <see cref="ItemsProvider"/>, failing when the table is not provider-backed.
@@ -618,7 +736,7 @@ public sealed partial class DataTable<TItem> : LibraryComponentBase, IDataTable<
     /// <exception cref="InvalidOperationException">Thrown when <see cref="ItemsProvider"/> is null.</exception>
     private DataTableItemsProvider<TItem> RequireItemsProvider() =>
         ItemsProvider ?? throw new InvalidOperationException(
-            $"{nameof(GoToPageAsync)} and {nameof(SortByAsync)} require {nameof(ItemsProvider)} to be set.");
+            $"{nameof(SortByAsync)} requires {nameof(ItemsProvider)} to be set.");
 
     /// <summary>
     /// Requests the current page from <paramref name="provider"/> and renders it. A response that is

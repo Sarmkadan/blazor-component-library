@@ -48,7 +48,7 @@ Add the stylesheet to the `<head>` of `App.razor` or `index.html`. The Chart JS 
 
 ### DataGrid example
 
-`DataTable<TItem>` has no built-in filter or pager, so this page filters, sorts and pages the data and passes each page to `SetData`. Click a header to sort; click again to reverse.
+`DataTable<TItem>` pages the rows it receives through `SetData`, so this page filters and sorts the data and passes all of it in. `PageIndexChanged` keeps the `Pagination` control in step with the table, and `GoToPageAsync` moves the table when the control changes. Click a header to sort; click again to reverse.
 
 ```razor
 @page "/people"
@@ -56,7 +56,7 @@ Add the stylesheet to the `<head>` of `App.razor` or `index.html`. The Chart JS 
 @using BlazorComponentLibrary.Components.Pagination
 
 <input placeholder="Filter by name" @oninput="e => Filter(e.Value?.ToString())" />
-<DataTable TItem="Person" @ref="_grid" PageSize="PageSize">
+<DataTable TItem="Person" @ref="_grid" PageSize="PageSize" PageIndexChanged="p => _page = p + 1">
     <TableHeader>
         <th @onclick="() => SortBy(nameof(Person.Name))">Name</th>
         <th @onclick="() => SortBy(nameof(Person.Age))">Age</th>
@@ -64,7 +64,7 @@ Add the stylesheet to the `<head>` of `App.razor` or `index.html`. The Chart JS 
     </TableHeader>
     <RowTemplate Context="p"><td>@p.Name</td><td>@p.Age</td><td>@p.City</td></RowTemplate>
 </DataTable>
-<Pagination CurrentPage="_page" TotalPages="_pageCount" CurrentPageChanged="p => { _page = p; Apply(); }" />
+<Pagination CurrentPage="_page" TotalPages="Math.Max(1, _grid?.PageCount ?? 1)" CurrentPageChanged="p => _grid!.GoToPageAsync(p - 1)" />
 
 @code {
     public sealed record Person(string Name, int Age, string City);
@@ -82,20 +82,19 @@ Add the stylesheet to the `<head>` of `App.razor` or `index.html`. The Chart JS 
     private DataTable<Person>? _grid;
     private string _filter = "", _sortBy = nameof(Person.Name);
     private bool _desc;
-    private int _page = 1, _pageCount = 1;
+    private int _page = 1;
 
     protected override void OnInitialized() => Apply();
     protected override void OnAfterRender(bool firstRender) { if (firstRender) Apply(); }
-    private void Filter(string? text) { _filter = text ?? ""; _page = 1; Apply(); }
+    private async Task Filter(string? text) { _filter = text ?? ""; Apply(); await _grid!.GoToPageAsync(0); }
     private void SortBy(string column) { _desc = _sortBy == column && !_desc; _sortBy = column; Apply(); }
 
     private void Apply()
     {
         var query = Source.Where(p => p.Name.Contains(_filter, StringComparison.OrdinalIgnoreCase));
         var sorted = (_desc ? query.OrderByDescending(Key) : query.OrderBy(Key)).ToList();
-        _pageCount = Math.Max(1, (int)Math.Ceiling(sorted.Count / (double)PageSize));
-        _page = Math.Clamp(_page, 1, _pageCount);
-        _grid?.SetData(sorted.Skip((_page - 1) * PageSize).Take(PageSize));
+        _grid?.SetData(sorted);
+        StateHasChanged();
     }
 
     private object Key(Person p) => _sortBy switch { "Age" => p.Age, "City" => p.City, _ => p.Name };

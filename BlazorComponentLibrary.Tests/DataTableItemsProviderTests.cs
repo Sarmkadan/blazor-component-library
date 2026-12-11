@@ -126,22 +126,6 @@ public sealed class DataTableItemsProviderTests : TestContext
     }
 
     /// <summary>
-    /// Verifies that paging without an ItemsProvider fails, since there is no remote source to page.
-    /// </summary>
-    [Fact]
-    public void GoToPageAsync_WithoutItemsProvider_ShouldThrowInvalidOperationException()
-    {
-        // Arrange
-        var table = new DataTable<Row>();
-
-        // Act
-        Func<Task> act = () => table.GoToPageAsync(1);
-
-        // Assert
-        act.Should().ThrowAsync<InvalidOperationException>();
-    }
-
-    /// <summary>
     /// Verifies that a table without an ItemsProvider still renders rows supplied through SetData.
     /// </summary>
     [Fact]
@@ -156,6 +140,6 @@ public sealed class DataTableItemsProviderTests : TestContext
 
         // Assert
         cut.WaitForAssertion(() => cut.Markup.Should().Contain("local"));
-        cut.Instance.TotalCount.Should().BeNull();
+        cut.Instance.TotalCount.Should().Be(1);
     }
 }
