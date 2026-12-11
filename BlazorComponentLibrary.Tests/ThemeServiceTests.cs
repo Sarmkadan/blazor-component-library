@@ -2,6 +2,7 @@ namespace BlazorComponentLibrary.Tests;
 
 using Xunit;
 using BlazorComponentLibrary.Services;
+using Microsoft.Extensions.Options;
 using Microsoft.JSInterop;
 using Moq;
 
@@ -151,4 +152,157 @@ public sealed class ThemeServiceTests
     {
         Assert.Throws<ArgumentNullException>(() => new ThemeService(null!));
     }
+
+    /// <summary>
+    /// Verifies that no JS interop call made by the service uses the <c>eval</c> identifier.
+    /// </summary>
+    [Fact]
+    public async Task JsInterop_AnyPath_NeverUsesEval()
+    {
+        // Arrange
+        var jsMock = CreateJsMock(stored: "Dark");
+        var service = CreateService(jsMock, new ThemeOptions());
+
+        // Act
+        await service.LoadThemeAsync();
+        await service.SetThemeAsync(ThemeMode.Light);
+        service.SetTheme(ThemeMode.System);
+
+        // Assert
+        Assert.DoesNotContain(JsCalls(jsMock), call => call.Identifier == "eval");
+    }
+
+    /// <summary>
+    /// Verifies that a configured StorageKey is passed to localStorage as an argument on both read and write.
+    /// </summary>
+    [Fact]
+    public async Task StorageKey_Custom_IsPassedAsArgumentOnReadAndWrite()
+    {
+        // Arrange
+        var jsMock = CreateJsMock();
+        var service = CreateService(jsMock, new ThemeOptions { StorageKey = "app-theme" });
+
+        // Act
+        await service.LoadThemeAsync();
+        await service.SetThemeAsync(ThemeMode.Dark);
+
+        // Assert
+        Assert.True(HasCall(jsMock, "localStorage.getItem", "app-theme"));
+        Assert.True(HasCall(jsMock, "localStorage.setItem", "app-theme", "Dark"));
+    }
+
+    /// <summary>
+    /// Verifies that EnablePersistence set to false produces no localStorage calls on load or set.
+    /// </summary>
+    [Fact]
+    public async Task EnablePersistenceFalse_MakesNoLocalStorageCalls()
+    {
+        // Arrange
+        var jsMock = CreateJsMock(stored: "Dark");
+        var service = CreateService(jsMock, new ThemeOptions { EnablePersistence = false });
+
+        // Act
+        await service.LoadThemeAsync();
+        await service.SetThemeAsync(ThemeMode.Light);
+
+        // Assert
+        Assert.DoesNotContain(JsCalls(jsMock), call => call.Identifier.StartsWith("localStorage.", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Verifies that the selected theme's CSS variables are set on the root element and the previous theme's
+    /// variables that the new theme does not define are removed.
+    /// </summary>
+    [Fact]
+    public async Task SetThemeAsync_AppliesSelectedThemeVariables_AndRemovesPreviousThemeVariables()
+    {
+        // Arrange
+        var options = new ThemeOptions
+        {
+            Themes = new Dictionary<string, ThemeDefinition>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["light"] = new ThemeDefinition
+                {
+                    CssVariables = { ["--bcl-primary"] = "#ffffff", ["--bcl-light-only"] = "#eeeeee" },
+                },
+                ["dark"] = new ThemeDefinition
+                {
+                    CssVariables = { ["--bcl-primary"] = "#000000" },
+                },
+            },
+        };
+        var jsMock = CreateJsMock();
+        var service = CreateService(jsMock, options);
+
+        // Act
+        await service.SetThemeAsync(ThemeMode.Light);
+        await service.SetThemeAsync(ThemeMode.Dark);
+
+        // Assert
+        Assert.True(HasCall(jsMock, "document.documentElement.style.setProperty", "--bcl-primary", "#ffffff"));
+        Assert.True(HasCall(jsMock, "document.documentElement.style.removeProperty", "--bcl-light-only"));
+        Assert.True(HasCall(jsMock, "document.documentElement.style.setProperty", "--bcl-primary", "#000000"));
+        Assert.False(HasCall(jsMock, "document.documentElement.style.removeProperty", "--bcl-primary"));
+    }
+
+    /// <summary>
+    /// Verifies that DefaultTheme 'dark' with nothing persisted in storage applies ThemeMode.Dark.
+    /// </summary>
+    [Fact]
+    public async Task LoadThemeAsync_EmptyStorageAndDefaultThemeDark_AppliesDark()
+    {
+        // Arrange
+        var jsMock = CreateJsMock(stored: null);
+        var service = CreateService(jsMock, new ThemeOptions { DefaultTheme = "dark" });
+
+        // Act
+        await service.LoadThemeAsync();
+
+        // Assert
+        Assert.Equal(ThemeMode.Dark, service.CurrentTheme);
+    }
+
+    /// <summary>
+    /// Creates a mocked IJSRuntime whose localStorage read returns <paramref name="stored"/>.
+    /// </summary>
+    /// <param name="stored">The value returned for the localStorage read, or <c>null</c> for an empty store.</param>
+    /// <returns>The mock, so tests can inspect recorded interop calls.</returns>
+    private static Mock<IJSRuntime> CreateJsMock(string? stored = null)
+    {
+        var jsMock = new Mock<IJSRuntime>();
+        jsMock
+            .Setup(js => js.InvokeAsync<string?>(It.IsAny<string>(), It.IsAny<object?[]?>()))
+            .Returns(new ValueTask<string?>(stored));
+        return jsMock;
+    }
+
+    /// <summary>
+    /// Creates a ThemeService with the given mock and options.
+    /// </summary>
+    /// <param name="jsMock">The mocked JS runtime.</param>
+    /// <param name="options">The theme options to supply through IOptions.</param>
+    /// <returns>A new ThemeService instance.</returns>
+    private static ThemeService CreateService(Mock<IJSRuntime> jsMock, ThemeOptions options) =>
+        new(jsMock.Object, logger: null, Options.Create(options));
+
+    /// <summary>
+    /// Returns every identifier and argument array passed to <c>IJSRuntime.InvokeAsync</c>, including void calls.
+    /// </summary>
+    /// <param name="jsMock">The mocked JS runtime.</param>
+    /// <returns>The recorded calls in invocation order.</returns>
+    private static List<(string Identifier, object?[] Args)> JsCalls(Mock<IJSRuntime> jsMock) =>
+        jsMock.Invocations
+            .Where(invocation => invocation.Method.Name == nameof(IJSRuntime.InvokeAsync))
+            .Select(invocation => ((string)invocation.Arguments[0], (object?[])invocation.Arguments[1]))
+            .ToList();
+
+    /// <summary>
+    /// Returns true when an interop call with exactly this identifier and argument list was recorded.
+    /// </summary>
+    /// <param name="jsMock">The mocked JS runtime.</param>
+    /// <param name="identifier">The JS identifier to match.</param>
+    /// <param name="args">The expected arguments, in order.</param>
+    /// <returns>True when a matching call exists.</returns>
+    private static bool HasCall(Mock<IJSRuntime> jsMock, string identifier, params object?[] args) =>
+        JsCalls(jsMock).Any(call => call.Identifier == identifier && call.Args.SequenceEqual(args));
 }

@@ -4,6 +4,7 @@ using BlazorComponentLibrary.Exceptions;
 using Microsoft.AspNetCore.Components;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.JSInterop;
 
 /// <summary>
@@ -11,14 +12,21 @@ using Microsoft.JSInterop;
 /// Writes a <c>data-bcl-theme</c> attribute (<c>"light"</c>, <c>"dark"</c>, or <c>"auto"</c>)
 /// to <c>document.documentElement</c> so CSS custom properties can vary by theme without
 /// a full page reload. The selected preference is persisted in <c>localStorage</c> under
-/// the key <c>bcl-theme</c>.
+/// <see cref="ThemeOptions.StorageKey"/> when <see cref="ThemeOptions.EnablePersistence"/> is <c>true</c>.
+/// The CSS variables of the active <c>light</c> or <c>dark</c> theme are set on the root element.
 /// </summary>
 public sealed class ThemeService : IThemeService
 {
     private readonly IJSRuntime _jsRuntime;
     private readonly ILogger<ThemeService> _logger;
+    private readonly ThemeOptions _options;
+    private readonly bool _hasConfiguredOptions;
     private ThemeMode _currentTheme = ThemeMode.System;
+    private IReadOnlyDictionary<string, string> _appliedVariables = NoVariables;
     private readonly object _eventLock = new();
+
+    private static readonly IReadOnlyDictionary<string, string> NoVariables =
+        new Dictionary<string, string>(StringComparer.Ordinal);
 
     /// <inheritdoc/>
     public ThemeMode CurrentTheme => _currentTheme;
@@ -38,11 +46,18 @@ public sealed class ThemeService : IThemeService
     /// <summary>Initialises a new instance of <see cref="ThemeService"/>.</summary>
     /// <param name="jsRuntime">The JS interop runtime injected by the DI container.</param>
     /// <param name="logger">Optional logger. When omitted a no-op logger is used.</param>
+    /// <param name="options">
+    /// Optional theme configuration. When omitted, persistence stays on under the key <c>bcl-theme</c>,
+    /// no CSS variables are set, and <see cref="ThemeOptions.DefaultTheme"/> is not applied (the theme
+    /// stays <see cref="ThemeMode.System"/> until one is selected).
+    /// </param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="jsRuntime"/> is null.</exception>
-    public ThemeService(IJSRuntime jsRuntime, ILogger<ThemeService>? logger = null)
+    public ThemeService(IJSRuntime jsRuntime, ILogger<ThemeService>? logger = null, IOptions<ThemeOptions>? options = null)
     {
         _jsRuntime = jsRuntime ?? throw new ArgumentNullException(nameof(jsRuntime));
         _logger = logger ?? NullLogger<ThemeService>.Instance;
+        _hasConfiguredOptions = options is not null;
+        _options = options?.Value ?? new ThemeOptions();
     }
 
     /// <inheritdoc/>
@@ -54,29 +69,36 @@ public sealed class ThemeService : IThemeService
     {
         _logger.LogDebug("Initializing theme service");
 
-        string? stored;
-        try
+        ThemeMode? persisted = null;
+        if (_options.EnablePersistence)
         {
-            _logger.LogDebug("Starting JS interop call to load the persisted theme");
-            stored = await _jsRuntime.InvokeAsync<string?>(
-                "eval", "localStorage.getItem('bcl-theme')")
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not ThemeServiceException)
-        {
-            _logger.LogError(ex, "Failed to initialize theme service through JS interop");
-            throw new ThemeServiceException("Failed to initialize theme service", ex);
+            string? stored;
+            try
+            {
+                _logger.LogDebug("Starting JS interop call to load the persisted theme");
+                stored = await _jsRuntime.InvokeAsync<string?>(
+                    "localStorage.getItem", _options.StorageKey)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not ThemeServiceException)
+            {
+                _logger.LogError(ex, "Failed to initialize theme service through JS interop");
+                throw new ThemeServiceException("Failed to initialize theme service", ex);
+            }
+
+            // Enum.IsDefined guards against stray numeric strings (e.g. "42") which
+            // Enum.TryParse would otherwise happily convert to an undefined enum value.
+            if (Enum.TryParse<ThemeMode>(stored, ignoreCase: true, out var parsed) &&
+                Enum.IsDefined(typeof(ThemeMode), parsed))
+            {
+                persisted = parsed;
+            }
         }
 
-        // Enum.IsDefined guards against stray numeric strings (e.g. "42") which
-        // Enum.TryParse would otherwise happily convert to an undefined enum value.
-        if (Enum.TryParse<ThemeMode>(stored, ignoreCase: true, out var persisted) &&
-            Enum.IsDefined(typeof(ThemeMode), persisted))
-        {
-            await ApplyThemeAsync(persisted, persist: false).ConfigureAwait(false);
-        }
-        // If the stored value is null, empty, or not a defined ThemeMode,
-        // we simply keep the default (ThemeMode.System) without throwing.
+        // Without a usable stored value (or with persistence disabled), fall back to DefaultTheme
+        // when options were configured; otherwise stay on System.
+        var fallback = _hasConfiguredOptions ? ResolveDefaultTheme() : ThemeMode.System;
+        await ApplyThemeAsync(persisted ?? fallback, persist: false).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -93,7 +115,7 @@ public sealed class ThemeService : IThemeService
         // by contract, and the in-memory theme remains authoritative even if the browser
         // update fails. Faults are observed inside PushToBrowserAsync so they never
         // surface as unobserved task exceptions. Use SetThemeAsync to await the update.
-        _ = PushToBrowserAsync(attributeValue, theme);
+        _ = PushToBrowserAsync(theme, attributeValue, persist: true);
 
         InvokeThemeChanged(theme);
         InvokeOnThemeChanged(attributeValue);
@@ -137,7 +159,7 @@ public sealed class ThemeService : IThemeService
             return;
         }
 
-        await PushToBrowserAsync(attributeValue, persist ? theme : null).ConfigureAwait(false);
+        await PushToBrowserAsync(theme, attributeValue, persist).ConfigureAwait(false);
 
         InvokeThemeChanged(theme);
         InvokeOnThemeChanged(attributeValue);
@@ -160,22 +182,43 @@ public sealed class ThemeService : IThemeService
         }
     }
 
-    private async Task PushToBrowserAsync(string attributeValue, ThemeMode? persistAs)
+    private async Task PushToBrowserAsync(ThemeMode theme, string attributeValue, bool persist)
     {
+        // Swap the tracked variables before the first await. Fire-and-forget pushes from SetTheme
+        // are queued in order, so each push removes exactly the variables its predecessor set.
+        var previousVariables = _appliedVariables;
+        var variables = ResolveCssVariables(theme);
+        _appliedVariables = variables;
+
         try
         {
-            _logger.LogDebug("Starting JS interop call to apply {ThemeMode}", persistAs ?? _currentTheme);
+            _logger.LogDebug("Starting JS interop call to apply {ThemeMode}", theme);
             await _jsRuntime.InvokeVoidAsync(
-                "eval",
-                $"document.documentElement.setAttribute('data-bcl-theme', '{attributeValue}')")
+                "document.documentElement.setAttribute", "data-bcl-theme", attributeValue)
                 .ConfigureAwait(false);
 
-            if (persistAs is { } theme)
+            foreach (var name in previousVariables.Keys)
+            {
+                if (!variables.ContainsKey(name))
+                {
+                    await _jsRuntime.InvokeVoidAsync(
+                        "document.documentElement.style.removeProperty", name)
+                        .ConfigureAwait(false);
+                }
+            }
+
+            foreach (var (name, value) in variables)
+            {
+                await _jsRuntime.InvokeVoidAsync(
+                    "document.documentElement.style.setProperty", name, value)
+                    .ConfigureAwait(false);
+            }
+
+            if (persist && _options.EnablePersistence)
             {
                 _logger.LogDebug("Starting JS interop call to persist {ThemeMode}", theme);
                 await _jsRuntime.InvokeVoidAsync(
-                    "eval",
-                    $"localStorage.setItem('bcl-theme', '{theme}')")
+                    "localStorage.setItem", _options.StorageKey, theme.ToString())
                     .ConfigureAwait(false);
 
                 _logger.LogInformation("Theme persisted with {ThemeMode}", theme);
@@ -183,22 +226,56 @@ public sealed class ThemeService : IThemeService
         }
         catch (InvalidOperationException ex)
         {
-            _logger.LogWarning(ex, "JS interop was unavailable while applying {ThemeMode}", persistAs ?? _currentTheme);
+            _logger.LogWarning(ex, "JS interop was unavailable while applying {ThemeMode}", theme);
             // JS interop is unavailable during server-side pre-rendering; the theme
             // is re-applied once InitializeAsync runs after the first render.
         }
         catch (JSDisconnectedException ex)
         {
-            _logger.LogWarning(ex, "JS runtime disconnected while applying {ThemeMode}", persistAs ?? _currentTheme);
+            _logger.LogWarning(ex, "JS runtime disconnected while applying {ThemeMode}", theme);
             // The browser circuit disconnected after the in-memory theme changed.
         }
         catch (JSException ex)
         {
-            _logger.LogError(ex, "JS interop failed while applying {ThemeMode}", persistAs ?? _currentTheme);
+            _logger.LogError(ex, "JS interop failed while applying {ThemeMode}", theme);
             // Browser-side failure (e.g. localStorage blocked). The in-memory theme
             // has already been updated and the ThemeChanged event has been raised.
         }
     }
+
+    /// <summary>
+    /// Returns the configured CSS variables for <paramref name="theme"/> when it resolves to a
+    /// registered <c>light</c> or <c>dark</c> theme; <see cref="ThemeMode.System"/> has none.
+    /// </summary>
+    private IReadOnlyDictionary<string, string> ResolveCssVariables(ThemeMode theme)
+    {
+        var themeName = theme switch
+        {
+            ThemeMode.Light => "light",
+            ThemeMode.Dark => "dark",
+            _ => null,
+        };
+
+        if (themeName is not null &&
+            _options.Themes is { } themes &&
+            themes.TryGetValue(themeName, out var definition) &&
+            definition?.CssVariables is { } variables)
+        {
+            return variables;
+        }
+
+        return NoVariables;
+    }
+
+    /// <summary>
+    /// Maps <see cref="ThemeOptions.DefaultTheme"/> to a <see cref="ThemeMode"/>.
+    /// Returns <see cref="ThemeMode.System"/> when the name does not map to a defined mode.
+    /// </summary>
+    private ThemeMode ResolveDefaultTheme() =>
+        Enum.TryParse<ThemeMode>(_options.DefaultTheme, ignoreCase: true, out var mode) &&
+        Enum.IsDefined(typeof(ThemeMode), mode)
+            ? mode
+            : ThemeMode.System;
 
     private void InvokeThemeChanged(ThemeMode theme)
     {

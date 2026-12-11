@@ -482,7 +482,7 @@ public sealed class ThemeSwitcherTests : TestContext
     {
         // Arrange
         JSInterop.Mode = JSRuntimeMode.Loose;
-        JSInterop.Setup<string?>("eval", IsGetItem).SetResult(null);
+        JSInterop.Setup<string?>("localStorage.getItem", IsGetItem).SetResult(null);
         Services.AddSingleton<IThemeService>(sp => new ThemeService(sp.GetRequiredService<IJSRuntime>()));
 
         // Act
@@ -502,7 +502,7 @@ public sealed class ThemeSwitcherTests : TestContext
     {
         // Arrange
         JSInterop.Mode = JSRuntimeMode.Loose;
-        JSInterop.Setup<string?>("eval", IsGetItem).SetResult("42");
+        JSInterop.Setup<string?>("localStorage.getItem", IsGetItem).SetResult("42");
         Services.AddSingleton<IThemeService>(sp => new ThemeService(sp.GetRequiredService<IJSRuntime>()));
 
         // Act
@@ -521,7 +521,7 @@ public sealed class ThemeSwitcherTests : TestContext
     {
         // Arrange
         JSInterop.Mode = JSRuntimeMode.Loose;
-        JSInterop.Setup<string?>("eval", IsGetItem).SetResult("Dark");
+        JSInterop.Setup<string?>("localStorage.getItem", IsGetItem).SetResult("Dark");
         Services.AddSingleton<IThemeService>(sp => new ThemeService(sp.GetRequiredService<IJSRuntime>()));
 
         // Act
@@ -576,8 +576,8 @@ public sealed class ThemeSwitcherTests : TestContext
     }
 
     private static bool IsGetItem(JSRuntimeInvocation inv) =>
-        inv.Arguments.Count == 1 && inv.Arguments[0] as string == "localStorage.getItem('bcl-theme')";
+        inv.Identifier == "localStorage.getItem" && inv.Arguments.Count == 1 && inv.Arguments[0] as string == "bcl-theme";
 
     private static bool IsSetItem(JSRuntimeInvocation inv) =>
-        inv.Arguments.Count == 1 && inv.Arguments[0] is string js && js.Contains("localStorage.setItem");
+        inv.Identifier == "localStorage.setItem";
 }
